@@ -7885,6 +7885,74 @@ fn expand_aggregate_query(sql: &str, native_scope: bool) -> AggregateExpandResul
     expanded
 }
 
+/// A lone table reference with an optional relation alias. Extra clauses,
+/// joins, sampling, and column alias lists require the original row source.
+fn lone_table_reference(sql: &str, start: usize) -> Option<(usize, usize)> {
+    let start = skip_ws_and_comments(sql, start);
+    let end = parse_qualified_name_span(sql, start)?;
+    let alias_start = skip_ws_and_comments(sql, end);
+    let source_end = if alias_start < sql.len() {
+        parse_alias_span(sql, alias_start)?.0
+    } else {
+        end
+    };
+    (skip_ws_and_comments(sql, source_end) == sql.len()).then_some((start, source_end))
+}
+
+/// A scalar measure-only query uses its outer source only to distinguish an
+/// empty view from a nonempty one. Preserve the view reference so binding
+/// still resolves its actual catalog, schema and base relation.
+fn scalar_measure_row_source(sql: &str, view_name: &str) -> Option<(std::ops::Range<usize>, String)> {
+    let query = sql.trim_end().trim_end_matches(';').trim_end();
+    let select_start = skip_ws_and_comments(query, 0);
+    if !matches_keyword_at(&query.to_ascii_uppercase(), select_start, "SELECT") {
+        return None;
+    }
+    let from = find_top_level_keyword(query, "FROM", select_start)?;
+    let (source_start, source_end) = lone_table_reference(query, from + "FROM".len())?;
+    let view = get_measure_view(view_name)?;
+    if !view.measures.iter().any(|measure| is_non_decomposable(&measure.expression)) {
+        return None;
+    }
+    let select = parser_ffi::parse_select(query).ok()?;
+    let [source] = select.tables.as_slice() else {
+        return None;
+    };
+    if source.is_subquery || !source.table_name.eq_ignore_ascii_case(view_name) {
+        return None;
+    }
+
+    let source_name = source.alias.as_deref().unwrap_or(&source.table_name);
+    let plain_projections = select.items.iter().all(|item| {
+        let expression = item.expression_sql.trim();
+        let Some((function, args)) = expression.split_once('(') else {
+            return false;
+        };
+        if !function.trim().trim_matches('"').eq_ignore_ascii_case("aggregate") {
+            return false;
+        }
+        let Some(name) = args.trim_end().strip_suffix(')') else {
+            return false;
+        };
+        let Some((qualifier, column)) = parse_simple_measure_ref(name) else {
+            return false;
+        };
+        item.is_measure_ref
+            && !item.contains_window
+            && qualifier.is_none_or(|name| name.eq_ignore_ascii_case(source_name))
+            && view.measures.iter().any(|measure| {
+                measure.is_decomposable && measure.column_name.eq_ignore_ascii_case(&column)
+            })
+    });
+    if select.items.is_empty() || !plain_projections {
+        return None;
+    }
+
+    let view_source = &query[source_start..source_end];
+    let replacement = format!("(SELECT 1 AS __yardstick_nonempty FROM {view_source} LIMIT 1)");
+    Some((source_start..source_end, replacement))
+}
+
 fn expand_aggregate_query_impl(sql: &str, native_scope: bool) -> AggregateExpandResult {
     let cte_expansion = if native_scope {
         CteExpansion { sql: sql.to_string(), had_aggregate: false, warnings: Vec::new() }
@@ -8347,6 +8415,12 @@ fn expand_aggregate_query_impl(sql: &str, native_scope: bool) -> AggregateExpand
     let plain_native_calls = parser_ffi::find_aggregates(&result_sql).unwrap_or_default();
     let mut plain_calls = extract_all_aggregate_calls(&result_sql);
     plain_calls.sort_by(|a, b| b.1.cmp(&a.1)); // Sort by position descending
+
+    if !plain_calls.is_empty() {
+        if let Some((range, source)) = scalar_measure_row_source(&result_sql, &primary_table_name) {
+            result_sql.replace_range(range, &source);
+        }
+    }
 
     for (measure_name, start, end) in plain_calls {
         let decorated_call = plain_native_calls.iter()
