@@ -141,3 +141,15 @@ does not preserve outer WHERE
 
 statement ok
 SET warnings_as_errors=false;
+
+# An unused distinct measure should not force the scalar revenue query to
+# read the grouped view's dimensions.
+statement ok
+CREATE VIEW issue_extension_distinct_v AS
+SELECT year, region, SUM(amount) AS MEASURE revenue, COUNT(DISTINCT year) AS MEASURE years
+FROM issue_extension_sales;
+
+query TT
+EXPLAIN (FORMAT JSON) SELECT AGGREGATE(revenue) FROM issue_extension_distinct_v;
+----
+physical_plan	<!REGEX>:(?s).*(HASH_GROUP_BY|"year"|"region").*

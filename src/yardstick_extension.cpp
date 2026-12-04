@@ -19,6 +19,10 @@
 #include "duckdb/parser/statement/extension_statement.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #if YARDSTICK_GRAMMAR_EXTENSION
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
@@ -37,6 +41,7 @@
 #endif
 #include "duckdb/logging/logger.hpp"
 
+#include <algorithm>
 #include <type_traits>
 #include <utility>
 
@@ -2848,6 +2853,53 @@ static void RegisterQueryFunction(ExtensionLoader &loader, TableFunction functio
     loader.RegisterFunction(std::move(info));
 }
 
+static void PruneUnusedMeasureGrouping(LogicalOperator &op) {
+    for (auto &child : op.children) {
+        PruneUnusedMeasureGrouping(*child);
+    }
+    if (op.type != LogicalOperatorType::LOGICAL_LIMIT) {
+        return;
+    }
+    auto &limit = op.Cast<LogicalLimit>();
+    auto &output = *limit.children[0];
+    if (limit.limit_val.Type() != LimitNodeType::CONSTANT_VALUE || limit.limit_val.GetConstantValue() != 1 ||
+        limit.offset_val.Type() != LimitNodeType::UNSET || output.type != LogicalOperatorType::LOGICAL_PROJECTION ||
+        output.expressions.size() != 1 || output.expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+        output.expressions[0]->GetAlias() != "__yardstick_nonempty") {
+        return;
+    }
+
+    // The outer expression only observes whether this plan yields a row.
+    // Projections and nonempty grouping sets preserve that property. A filter
+    // above the aggregate (HAVING) or a global aggregate can change it.
+    auto *source = output.children[0].get();
+    while (source->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        source = source->children[0].get();
+    }
+    if (source->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+        return;
+    }
+    auto &aggregate = source->Cast<LogicalAggregate>();
+    if (aggregate.groups.empty() ||
+        std::any_of(aggregate.grouping_sets.begin(), aggregate.grouping_sets.end(),
+                    [](const GroupingSet &set) { return set.empty(); }) ||
+        std::any_of(aggregate.groups.begin(), aggregate.groups.end(), [](const unique_ptr<Expression> &group) {
+            auto type = group->GetExpressionClass();
+            return type != ExpressionClass::BOUND_COLUMN_REF && type != ExpressionClass::BOUND_CONSTANT;
+        })) {
+        return;
+    }
+    // Keep grouping over computed inputs on the normal path. A scan and its
+    // input filter can prove nonemptiness without evaluating any dimension.
+    auto &group_input = *aggregate.children[0];
+    auto &scan = group_input.type == LogicalOperatorType::LOGICAL_FILTER ? *group_input.children[0] : group_input;
+    if (scan.type != LogicalOperatorType::LOGICAL_GET) {
+        return;
+    }
+    auto input = std::move(aggregate.children[0]);
+    output.children[0] = std::move(input);
+}
+
 static void LoadInternal(ExtensionLoader &loader) {
     RegisterYardstickAggregateStateFunctions(loader);
     // Initialize parser FFI function pointers before registering query entry points.
@@ -2882,6 +2934,12 @@ static void LoadInternal(ExtensionLoader &loader) {
     auto &db = loader.GetDatabaseInstance();
     auto &config = DBConfig::GetConfig(db);
     RegisterYardstickDefinitionStore(config);
+
+    OptimizerExtension optimizer;
+    optimizer.pre_optimize_function = [](OptimizerExtensionInput &, unique_ptr<LogicalOperator> &plan) {
+        PruneUnusedMeasureGrouping(*plan);
+    };
+    OptimizerExtension::Register(config, std::move(optimizer));
 
     // Enable parser_override so yardstick intercepts queries before DuckDB's native parser.
     // FALLBACK mode: if our override doesn't handle the query, DuckDB's parser takes over.

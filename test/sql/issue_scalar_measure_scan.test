@@ -1,0 +1,95 @@
+# name: test/sql/issue_scalar_measure_scan.test
+# description: Scalar consumers preserve grouped-view semantics when they only need row existence.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+CREATE TABLE scan_sales(year INTEGER, region VARCHAR, amount INTEGER);
+
+statement ok
+INSERT INTO scan_sales VALUES (2023, 'North', 15), (2023, 'North', 12), (2024, 'South', 28);
+
+statement ok
+CREATE VIEW scan_v AS
+SELECT year, region,
+       SUM(amount) AS MEASURE revenue,
+       COUNT(*) AS MEASURE order_count,
+       COUNT(DISTINCT year) AS MEASURE years
+FROM scan_sales;
+
+query RR
+SELECT AGGREGATE(v.revenue), AGGREGATE(v.order_count) FROM scan_v AS v;
+----
+55.0	3.0
+
+query R
+SELECT AGGREGATE(years) FROM scan_v;
+----
+2.0
+
+query IR rowsort
+SELECT year, AGGREGATE(revenue) FROM scan_v;
+----
+2023	27.0
+2024	28.0
+
+query R
+SELECT AGGREGATE(revenue) FROM scan_v WHERE region = 'North';
+----
+27.0
+
+query ITI rowsort
+SELECT year, region, years FROM scan_v;
+----
+2023	North	1
+2024	South	1
+
+# A view's HAVING clause can suppress every group even if its base has rows.
+statement ok
+CREATE VIEW scan_having_v AS
+SELECT year, COUNT(*) AS MEASURE order_count, COUNT(DISTINCT region) AS MEASURE regions
+FROM scan_sales GROUP BY year HAVING COUNT(*) > 100;
+
+query I
+SELECT AGGREGATE(order_count) FROM scan_having_v;
+----
+NULL
+
+# Bind the row source through the view, including when another schema has a
+# different table under the same name.
+statement ok
+CREATE SCHEMA scan_other;
+
+statement ok
+CREATE TABLE scan_other.scan_sales(year INTEGER, region VARCHAR, amount INTEGER);
+
+statement ok
+SET schema = 'scan_other';
+
+query I
+SELECT AGGREGATE(order_count) FROM main.scan_v;
+----
+0
+
+statement ok
+SET schema = 'main';
+
+statement ok
+DELETE FROM scan_sales;
+
+query RR
+SELECT AGGREGATE(revenue), AGGREGATE(order_count) FROM scan_v;
+----
+NULL	NULL
+
+# A global aggregate still produces a row on empty input.
+statement ok
+CREATE VIEW scan_global_v AS
+SELECT COUNT(*) AS MEASURE order_count, COUNT(DISTINCT year) AS MEASURE years
+FROM scan_sales;
+
+query I
+SELECT AGGREGATE(order_count) FROM scan_global_v;
+----
+0
