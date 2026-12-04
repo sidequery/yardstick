@@ -1,0 +1,34 @@
+# name: test/sql/issue_measure_syntax_errors.test
+# description: A missing SELECT-list comma reports an error and leaves the session usable.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+CREATE TABLE measure_syntax_sales(year INTEGER, region VARCHAR, amount INTEGER);
+
+statement ok
+INSERT INTO measure_syntax_sales VALUES (2023, 'North', 15), (2024, 'North', 28);
+
+statement error
+CREATE VIEW measure_syntax_v AS
+SELECT year, region,
+       SUM(amount) AS MEASURE revenue,
+       COUNT(*) AS MEASURE order_count
+       COUNT(DISTINCT year) AS MEASURE years
+FROM measure_syntax_sales;
+----
+Parser Error
+
+statement ok
+CREATE VIEW measure_syntax_v AS
+SELECT year, region,
+       SUM(amount) AS MEASURE revenue,
+       COUNT(*) AS MEASURE order_count,
+       COUNT(DISTINCT year) AS MEASURE years
+FROM measure_syntax_sales;
+
+query RR
+SELECT AGGREGATE(revenue), AGGREGATE(years) FROM measure_syntax_v;
+----
+43.0	2.0

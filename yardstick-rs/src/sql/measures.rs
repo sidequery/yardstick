@@ -5200,16 +5200,23 @@ fn lower_measure_declarations(
         })
         .collect();
 
-    // Apply replacements in reverse order
+    // The compatibility scanner can report overlapping items when a comma
+    // is missing. Validate against the original SQL before changing offsets.
+    replacements.sort_unstable_by_key(|(start, _, _)| *start);
+    let mut previous_end = 0;
+    for (start, end, _) in &replacements {
+        if *start < previous_end || start >= end || sql.get(*start..*end).is_none() {
+            return Err(YardstickError::SqlParse(
+                "Invalid AS MEASURE declarations. Check the SELECT list for missing commas."
+                    .to_string(),
+            ));
+        }
+        previous_end = *end;
+    }
+
     let mut clean_sql = sql.to_string();
-    replacements.sort_by(|a, b| b.0.cmp(&a.0));
-    for (start, end, replacement) in replacements {
-        clean_sql = format!(
-            "{}{}{}",
-            &clean_sql[..start],
-            replacement,
-            &clean_sql[end..]
-        );
+    for (start, end, replacement) in replacements.into_iter().rev() {
+        clean_sql.replace_range(start..end, &replacement);
     }
 
     clean_sql = rewrite_percentile_within_group(&clean_sql);
