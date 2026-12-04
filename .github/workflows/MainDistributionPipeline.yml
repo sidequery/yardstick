@@ -1,6 +1,6 @@
 #
 # Build and test the extension using the DuckDB reusable CI workflow.
-# Require the legacy release and the pinned DuckDB 2.0 release to build and test.
+# Require the legacy and supported DuckDB 2.0 releases to build and test.
 # DuckDB main is checked separately by the scheduled canary workflow.
 #
 name: Main Extension Distribution Pipeline
@@ -27,11 +27,19 @@ jobs:
       exclude_archs: "wasm_mvp;wasm_eh;wasm_threads;linux_amd64_gcc4;windows_amd64_rtools;windows_amd64_mingw"
 
   duckdb-release-build:
-    name: Build DuckDB v2.0.0 extension binaries
+    name: Build DuckDB ${{ matrix.duckdb_version }} extension binaries
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - duckdb_version: v2.0.0
+            duckdb_commit: d54cbbe3df17e8e5ce68312f483b4155836112aa
+          - duckdb_version: v2.0.1
+            duckdb_commit: 8d78114e90a53823803660bf821f6073ac87da8c
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@fe955ed3a046b0324cac2c691e73d8d776a7d5cc
     with:
-      duckdb_version: v2.0.0
-      duckdb_commit: d54cbbe3df17e8e5ce68312f483b4155836112aa
+      duckdb_version: ${{ matrix.duckdb_version }}
+      duckdb_commit: ${{ matrix.duckdb_commit }}
       ci_tools_version: fe955ed3a046b0324cac2c691e73d8d776a7d5cc
       test_config: '{"test_env_variables":{"YARDSTICK_NATIVE_PEG":"1"}}'
       extension_name: yardstick

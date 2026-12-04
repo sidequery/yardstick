@@ -38,6 +38,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <type_traits>
 #include <unordered_set>
 
 namespace duckdb {
@@ -90,6 +91,21 @@ struct SyntaxCapture {
 thread_local SyntaxCapture *active_capture = nullptr;
 thread_local const NativeYardstickParseScope *active_parse_scope = nullptr;
 thread_local ClientContext *active_bind_context = nullptr;
+
+// DuckDB 2.0.1 moved the token buffer into TokenizerBehavior.
+template <class Behavior = TokenizerBehavior>
+vector<MatcherToken> TokenizeNativeSql(const CompiledGrammar &grammar, const string &sql) {
+    if constexpr (std::is_constructible_v<Behavior, const string &>) {
+        Behavior behavior(sql);
+        grammar.GetTokenizer().TokenizeInput(behavior);
+        return std::move(behavior.tokens);
+    } else {
+        vector<MatcherToken> tokens;
+        Behavior behavior(sql, tokens);
+        grammar.GetTokenizer().TokenizeInput(behavior);
+        return tokens;
+    }
+}
 
 // CURRENT is an expression only inside an AT SET value or WHERE predicate.
 // Work from native tokens so literals, quoted names and comments cannot open
@@ -204,8 +220,7 @@ void CaptureSpan(ParseResult &first, ParseResult &last, bool measure = false) {
     if (!active_capture) {
         throw ParserException("Yardstick syntax must be processed by the Yardstick parser override");
     }
-    active_capture->spans.push_back({first.offset.GetIndex(),
-                                    last.offset.GetIndex() + last.length.GetIndex(), measure});
+    active_capture->spans.push_back({first.GetLocation().Start(), last.GetLocation().End(), measure});
 }
 
 ParseResult &UnwrapModifier(ParseResult &result) {
@@ -237,8 +252,9 @@ string DimensionSource(ParseResult &result) {
     // Dimension matching shares the outer query's spelling. Keep its source
     // expression, with boundaries supplied by PEG rather than a text scanner.
     auto &sql = *active_capture->source;
-    auto start = result.offset.GetIndex();
-    auto length = result.length.GetIndex();
+    auto location = result.GetLocation();
+    auto start = location.Start();
+    auto length = location.length;
     if (start > sql.size() || length > sql.size() - start) {
         throw ParserException("Yardstick dimension source location is out of range");
     }
@@ -316,7 +332,7 @@ arena_ptr<TransformResultValue> TransformAt(PEGTransformer &transformer, ParseRe
     unique_ptr<ParsedExpression> expression =
         make_uniq<FunctionExpression>("__yardstick_at", vector<unique_ptr<ParsedExpression>> {});
     if (active_capture->source) {
-        NativeAtClause clause {result.offset.GetIndex(), result.offset.GetIndex() + result.length.GetIndex(), {},
+        NativeAtClause clause {result.GetLocation().Start(), result.GetLocation().End(), {},
                                expression.get()};
         auto &list = result.Cast<ListParseResult>();
         for (auto &child : list.Child<RepeatParseResult>(2).GetChildren()) {
@@ -341,8 +357,7 @@ arena_ptr<TransformResultValue> TransformMeasure(PEGTransformer &transformer, Pa
             auto &source_alias = list.GetChild(3);
             active_capture->measures.push_back({DimensionSource(source_expression),
                                                expression->GetAlias().GetIdentifierName(), DimensionSource(source_alias),
-                                               source_expression.offset.GetIndex(),
-                                               source_alias.offset.GetIndex() + source_alias.length.GetIndex(),
+                                               source_expression.GetLocation().Start(), source_alias.GetLocation().End(),
                                                expression.get()});
         }
     }
@@ -359,8 +374,8 @@ arena_ptr<TransformResultValue> TransformCurrentDimension(PEGTransformer &transf
     vector<unique_ptr<ParsedExpression>> children;
     children.push_back(transformer.Transform<unique_ptr<ParsedExpression>>(list.GetChild(dimension_index)));
     if (active_capture) {
-        active_capture->current_references.push_back({children[0]->ToString(), result.offset.GetIndex(),
-                                                      result.offset.GetIndex() + result.length.GetIndex()});
+        active_capture->current_references.push_back({children[0]->ToString(), result.GetLocation().Start(),
+                                                      result.GetLocation().End()});
     }
     unique_ptr<ParsedExpression> expression = make_uniq<FunctionExpression>("current", std::move(children));
     return transformer.MakeResult<unique_ptr<ParsedExpression>>(std::move(expression));
@@ -1395,9 +1410,7 @@ vector<PivotSourceReplacement> NativeMeasurePivotReplacements(
     if (!options || !options->compiled_grammar) return replacements;
     auto parser_options = *options;
     auto &grammar = *options->compiled_grammar;
-    vector<MatcherToken> tokens;
-    TokenizerBehavior behavior(sql, tokens);
-    grammar.GetTokenizer().TokenizeInput(behavior);
+    auto tokens = TokenizeNativeSql(grammar, sql);
     TokenIterator iterator(tokens);
     while (iterator.HasMoreStatements()) {
         vector<MatcherSuggestion> suggestions;
@@ -1614,9 +1627,7 @@ YardstickQueryScopeList *FindNativeYardstickQueryScopes(const char *sql_p) {
         }
         auto options = active_parse_scope->ParserConfig();
         auto &grammar = *options.compiled_grammar;
-        vector<MatcherToken> tokens;
-        TokenizerBehavior behavior(sql, tokens);
-        grammar.GetTokenizer().TokenizeInput(behavior);
+        auto tokens = TokenizeNativeSql(grammar, sql);
         TokenIterator iterator(tokens);
         vector<NativeQueryScope> scopes;
         while (iterator.HasMoreStatements()) {
@@ -1763,9 +1774,7 @@ YardstickAggregateCallList *FindNativeYardstickAggregates(const char *sql_p) {
             }
             return location;
         };
-        vector<MatcherToken> source_tokens;
-        TokenizerBehavior token_behavior(sql, source_tokens);
-        active_parse_scope->ParserConfig().compiled_grammar->GetTokenizer().TokenizeInput(token_behavior);
+        auto source_tokens = TokenizeNativeSql(*active_parse_scope->ParserConfig().compiled_grammar, sql);
         source_tokens.erase(std::remove_if(source_tokens.begin(), source_tokens.end(), [](const MatcherToken &token) {
             return token.type == TokenType::COMMENT || token.type == TokenType::END_OF_INPUT;
         }), source_tokens.end());
@@ -1945,9 +1954,7 @@ bool NormalizeYardstickGrammar(ParserExtensionInfo *info, const ParserOptions &o
     if (!grammar) {
         return false;
     }
-    vector<MatcherToken> tokens;
-    TokenizerBehavior behavior(sql, tokens);
-    grammar->GetTokenizer().TokenizeInput(behavior);
+    auto tokens = TokenizeNativeSql(*grammar, sql);
     bool has_custom_syntax = false;
     for (idx_t i = 1; i < tokens.size(); i++) {
         has_custom_syntax |=

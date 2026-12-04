@@ -285,7 +285,7 @@ SELECT yardstick_finalize(state)
 FROM (SELECT AGGREGATE(revenue) EXPORT_STATE AS state FROM sales);
 ```
 
-Combining exported states follows DuckDB's native state semantics: it does not retain a cross-shard set of distinct input values. Combining states exported with `DISTINCT` therefore does not remove duplicates shared by different shards. Recompute from the combined base rows when global distinctness is required.
+DuckDB 2.0.1 rejects `EXPORT_STATE` on aggregates with `DISTINCT`, including `AGGREGATE(DISTINCT measure) EXPORT_STATE`. DuckDB 2.0.0 allowed these exports, and combining the states counted values shared by multiple shards once per shard. Recompute from the combined base rows when global distinctness is required.
 
 The native frontend also supports full and partial `CREATE VIEW` column lists for measure views. Header names apply to both dimensions and measures, while derived measures retain their declaration dependencies. Star projections are expanded against the originating session before header positions are mapped. Temporary definitions stay session-local; a single statement cannot combine temporary and permanent measure views with the same name.
 
@@ -295,7 +295,7 @@ This is a staged frontend migration: forms the native grammar cannot parse retai
 
 For the combined-grammar regression suite, configure with `-DYARDSTICK_BUILD_GRAMMAR_TEST_EXTENSION=ON`, build `yardstick_test_grammar_loadable_extension`, and run the SQL tests with `YARDSTICK_NATIVE_PEG=1` and `YARDSTICK_GRAMMAR_TEST_EXTENSION` set to the fixture extension's absolute path. The fixture is excluded from normal builds.
 
-Supported build targets are DuckDB **v2.0.0** (pinned to `d54cbbe3df17e8e5ce68312f483b4155836112aa`) and legacy **v1.5.5**. The submodule and release CI use that exact 2.0 engine commit. CI requires both targets to build and pass tests; DuckDB `main` runs separately as a scheduled, advisory canary.
+Supported build targets are DuckDB **v2.0.1**, **v2.0.0**, and legacy **v1.5.5**. The submodule and release build use v2.0.1 at `8d78114e90a53823803660bf821f6073ac87da8c`. CI builds and tests all three targets. DuckDB `main` runs separately as a scheduled, advisory canary.
 
 Prerequisites:
 - CMake 3.12+
