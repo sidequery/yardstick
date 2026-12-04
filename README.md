@@ -285,7 +285,7 @@ SELECT yardstick_finalize(state)
 FROM (SELECT AGGREGATE(revenue) EXPORT_STATE AS state FROM sales);
 ```
 
-Combining exported states follows DuckDB's native state semantics: it does not retain a cross-shard set of distinct input values. Combining states exported with `DISTINCT` therefore does not remove duplicates shared by different shards. Recompute from the combined base rows when global distinctness is required.
+DuckDB 2.0.1 rejects `EXPORT_STATE` on aggregates with `DISTINCT`, including `AGGREGATE(DISTINCT measure) EXPORT_STATE`. DuckDB 2.0.0 allowed these exports, and combining the states counted values shared by multiple shards once per shard. Recompute from the combined base rows when global distinctness is required.
 
 The native frontend also supports full and partial `CREATE VIEW` column lists for measure views. Header names apply to both dimensions and measures, while derived measures retain their declaration dependencies. Star projections are expanded against the originating session before header positions are mapped. Temporary definitions stay session-local; a single statement cannot combine temporary and permanent measure views with the same name.
 

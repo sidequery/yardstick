@@ -219,14 +219,36 @@ SELECT AGGREGATE(row_count) FILTER (WHERE TRUE) AT (ALL) FROM decoration_v WHERE
 ----
 5
 
-# Native DISTINCT states combine their already accumulated statistics; they do
-# not retain a set of values for deduplication between independent shards.
-query R
+# DuckDB 2.0.0 exported DISTINCT states without retaining cross-shard
+# distinctness. 2.0.1 rejects the export. Both syntaxes must behave alike.
+statement ok
+CREATE TEMP TABLE distinct_state_results(producer VARCHAR PRIMARY KEY, combined HUGEINT NOT NULL);
+
+statement maybe
+INSERT INTO distinct_state_results
 WITH states AS (
-    SELECT area, AGGREGATE(DISTINCT revenue) EXPORT_STATE AS state
-    FROM decoration_v GROUP BY area
+    SELECT g, sum(DISTINCT x) EXPORT_STATE AS state
+    FROM decoration_scope_rows GROUP BY g
 )
-SELECT yardstick_finalize(yardstick_combine(a.state, b.state))
-FROM states a, states b WHERE a.area = 'a' AND b.area = 'b';
+SELECT 'native', yardstick_finalize(yardstick_combine(a.state, b.state))
+FROM states a, states b WHERE a.g = 1 AND b.g = 2;
 ----
-70.0
+Binder Error: EXPORT_STATE is not supported for DISTINCT aggregates
+
+statement maybe
+INSERT INTO distinct_state_results
+WITH states AS (
+    SELECT area, AGGREGATE(DISTINCT total) EXPORT_STATE AS state
+    FROM decoration_scope_v GROUP BY area
+)
+SELECT 'yardstick', yardstick_finalize(yardstick_combine(a.state, b.state))
+FROM states a, states b WHERE a.area = 1 AND b.area = 2;
+----
+Binder Error: EXPORT_STATE is not supported for DISTINCT aggregates
+
+query II
+SELECT count(*) IN (0, 2) AND coalesce(bool_and(combined = 70), true),
+       (SELECT sum(DISTINCT x) FROM decoration_scope_rows)
+FROM distinct_state_results;
+----
+true	60

@@ -6,16 +6,6 @@ require-env YARDSTICK_NATIVE_PEG 1
 
 require yardstick
 
-# Match native DISTINCT state semantics: overlap between shards is not deduplicated.
-query II
-WITH data(shard, value) AS (VALUES (1, 10), (1, 20), (2, 10), (2, 30)),
-     states AS (SELECT shard, sum(DISTINCT value) EXPORT_STATE AS state FROM data GROUP BY shard)
-SELECT yardstick_finalize(yardstick_combine(a.state, b.state)),
-       (SELECT sum(DISTINCT value) FROM data)
-FROM states a, states b WHERE a.shard = 1 AND b.shard = 2;
-----
-70	60
-
 query R
 SELECT yardstick_finalize(avg(i) EXPORT_STATE) FROM range(6) t(i);
 ----
