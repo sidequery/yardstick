@@ -38,6 +38,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <type_traits>
 #include <unordered_set>
 
 namespace duckdb {
@@ -90,6 +91,21 @@ struct SyntaxCapture {
 thread_local SyntaxCapture *active_capture = nullptr;
 thread_local const NativeYardstickParseScope *active_parse_scope = nullptr;
 thread_local ClientContext *active_bind_context = nullptr;
+
+// DuckDB 2.0.1 moved the token buffer into TokenizerBehavior.
+template <class Behavior = TokenizerBehavior>
+vector<MatcherToken> TokenizeNativeSql(const CompiledGrammar &grammar, const string &sql) {
+    if constexpr (std::is_constructible_v<Behavior, const string &>) {
+        Behavior behavior(sql);
+        grammar.GetTokenizer().TokenizeInput(behavior);
+        return std::move(behavior.tokens);
+    } else {
+        vector<MatcherToken> tokens;
+        Behavior behavior(sql, tokens);
+        grammar.GetTokenizer().TokenizeInput(behavior);
+        return tokens;
+    }
+}
 
 // CURRENT is an expression only inside an AT SET value or WHERE predicate.
 // Work from native tokens so literals, quoted names and comments cannot open
@@ -1394,9 +1410,7 @@ vector<PivotSourceReplacement> NativeMeasurePivotReplacements(
     if (!options || !options->compiled_grammar) return replacements;
     auto parser_options = *options;
     auto &grammar = *options->compiled_grammar;
-    vector<MatcherToken> tokens;
-    TokenizerBehavior behavior(sql, tokens);
-    grammar.GetTokenizer().TokenizeInput(behavior);
+    auto tokens = TokenizeNativeSql(grammar, sql);
     TokenIterator iterator(tokens);
     while (iterator.HasMoreStatements()) {
         vector<MatcherSuggestion> suggestions;
@@ -1613,9 +1627,7 @@ YardstickQueryScopeList *FindNativeYardstickQueryScopes(const char *sql_p) {
         }
         auto options = active_parse_scope->ParserConfig();
         auto &grammar = *options.compiled_grammar;
-        vector<MatcherToken> tokens;
-        TokenizerBehavior behavior(sql, tokens);
-        grammar.GetTokenizer().TokenizeInput(behavior);
+        auto tokens = TokenizeNativeSql(grammar, sql);
         TokenIterator iterator(tokens);
         vector<NativeQueryScope> scopes;
         while (iterator.HasMoreStatements()) {
@@ -1762,9 +1774,7 @@ YardstickAggregateCallList *FindNativeYardstickAggregates(const char *sql_p) {
             }
             return location;
         };
-        vector<MatcherToken> source_tokens;
-        TokenizerBehavior token_behavior(sql, source_tokens);
-        active_parse_scope->ParserConfig().compiled_grammar->GetTokenizer().TokenizeInput(token_behavior);
+        auto source_tokens = TokenizeNativeSql(*active_parse_scope->ParserConfig().compiled_grammar, sql);
         source_tokens.erase(std::remove_if(source_tokens.begin(), source_tokens.end(), [](const MatcherToken &token) {
             return token.type == TokenType::COMMENT || token.type == TokenType::END_OF_INPUT;
         }), source_tokens.end());
@@ -1944,9 +1954,7 @@ bool NormalizeYardstickGrammar(ParserExtensionInfo *info, const ParserOptions &o
     if (!grammar) {
         return false;
     }
-    vector<MatcherToken> tokens;
-    TokenizerBehavior behavior(sql, tokens);
-    grammar->GetTokenizer().TokenizeInput(behavior);
+    auto tokens = TokenizeNativeSql(*grammar, sql);
     bool has_custom_syntax = false;
     for (idx_t i = 1; i < tokens.size(); i++) {
         has_custom_syntax |=
