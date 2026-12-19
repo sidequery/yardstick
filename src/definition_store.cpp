@@ -1823,6 +1823,47 @@ static unique_ptr<SelectStatement> StaticQuerySource(optional_ptr<CatalogEntryRe
 static bool SemanticMacroSource(CatalogEntryRetriever &retriever, FunctionExpression &function, bool table,
                                 bool saved, string *source = nullptr);
 
+bool BatchReadsTemporaryView(SQLStatement &statement, const Identifier &name) {
+    bool found = false;
+    DefinitionSourceVisitor sources([&](BaseTableRef &table, const DefinitionSourceVisitor::CteNames &visible) {
+        if (table.Table() != name) return;
+        auto &target = table.GetQualifiedName();
+        if (!target.Catalog().empty()) {
+            found |= target.Catalog() == "temp";
+        } else if (target.Schema().empty()) {
+            found |= !visible.count(StringUtil::Lower(name.GetIdentifierName()));
+        } else {
+            found |= target.Schema() == "temp" || target.Schema() == "temporary" || target.Schema() == "pg_temp";
+        }
+    });
+    if (auto query = StatementQuery(statement)) sources.Query(*query);
+    if (statement.type != StatementType::CREATE_STATEMENT) return found;
+    auto &info = *statement.Cast<CreateStatement>().info;
+    if (info.type == CatalogType::MACRO_ENTRY || info.type == CatalogType::TABLE_MACRO_ENTRY) {
+        // Macro bodies aren't statement queries. Inspect literal sources in
+        // them without binding or executing the newly defined macro.
+        sources.visit_function = [&](FunctionExpression &function, TableFunctionRef *table, const auto &visible) {
+            if (!table) return;
+            if (auto nested = StaticQuerySource(nullptr, function, false)) sources.Query(*nested->node, visible);
+        };
+        for (auto &macro : info.Cast<CreateMacroInfo>().macros) {
+            if (info.type == CatalogType::TABLE_MACRO_ENTRY) {
+                sources.Query(*macro->Cast<TableMacroFunction>().query_node);
+            } else {
+                SelectNode body;
+                body.select_list.push_back(macro->Cast<ScalarMacroFunction>().expression->Copy());
+                sources.Query(body);
+            }
+        }
+    } else if (info.type != CatalogType::VIEW_ENTRY) {
+        return found;
+    }
+    // A saved definition would outlive the batch and could later resolve
+    // the same name against a different object. Require a materialized read.
+    if (found) throw ParserException("A view or macro cannot retain a batch-local TEMPORARY AS MEASURE view");
+    return false;
+}
+
 string ExpandStaticQuerySources(const string &sql, bool preflight) {
     if (sql.find('(') == string::npos) return sql;
     Parser parser(*CurrentNativeYardstickParserOptions());

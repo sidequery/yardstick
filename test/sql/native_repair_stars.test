@@ -100,3 +100,62 @@ SELECT COLUMNS(* EXCLUDE (region, n))FROM star_renamed;
 ----
 1	37
 2	50
+
+# R37. The TEMP view is a batch-local measure source for the CTAS.
+statement ok
+CREATE TEMP VIEW star_tmp AS SELECT y, SUM(a) AS MEASURE revenue FROM star_facts;
+CREATE TEMP TABLE star_used AS SELECT * FROM star_tmp;
+
+query II rowsort
+SELECT y, revenue FROM star_used;
+----
+1	37
+2	50
+
+statement error
+SELECT * FROM star_tmp;
+----
+Table with name star_tmp does not exist
+
+statement ok
+CREATE TEMP VIEW star_tmp AS SELECT y, SUM(a) AS MEASURE revenue FROM star_facts;
+CREATE TEMP TABLE star_replaced AS
+SELECT s.* EXCLUDE (revenue) REPLACE (s.revenue * 2 AS y) FROM star_tmp s;
+
+query I
+SELECT y FROM star_replaced;
+----
+174
+
+statement ok
+CREATE TEMP VIEW star_tmp AS SELECT y, SUM(a) AS MEASURE revenue FROM star_facts;
+CREATE TEMP TABLE star_columns AS SELECT COLUMNS('^rev') FROM star_tmp;
+
+query I
+SELECT revenue FROM star_columns;
+----
+87
+
+statement error
+CREATE TEMP VIEW star_unused AS SELECT y, SUM(a) AS MEASURE revenue FROM star_facts;
+CREATE TEMP TABLE star_no_measure AS SELECT COLUMNS('^y$') FROM star_unused;
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views must be used|Parser Error).*
+
+statement error
+CREATE TEMP VIEW star_unused AS SELECT y, SUM(a) AS MEASURE revenue FROM star_facts;
+CREATE TEMP TABLE star_excluded AS SELECT * EXCLUDE (revenue) FROM star_unused;
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views must be used|Parser Error).*
+
+statement error
+CREATE TEMP VIEW star_unused AS SELECT y, SUM(a) AS MEASURE revenue FROM star_facts;
+CREATE TEMP TABLE star_unrelated AS SELECT d.* FROM star_unused CROSS JOIN (SELECT 1 AS revenue) d;
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views must be used|Parser Error).*
+
+statement error
+CREATE TEMP VIEW star_direct AS SELECT y, SUM(a) AS MEASURE revenue FROM star_facts;
+SELECT * FROM star_direct;
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views cannot be returned directly|Parser Error).*

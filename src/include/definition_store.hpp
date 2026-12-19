@@ -12,6 +12,7 @@ class BaseTableRef;
 string NormalizeNativeMeasureShorthand(const string &sql);
 string ExpandStaticQuerySources(const string &sql, bool preflight = false);
 void RetainSemanticMacro(BoundStatement &bound, SQLStatement &original, const string &sql);
+bool BatchReadsTemporaryView(SQLStatement &statement, const Identifier &name);
 string NormalizeNativeDmlInputs(const string &sql, SQLStatement &statement);
 string LowerNativeMeasureStatement(const string &sql, bool *inline_measures = nullptr);
 unique_ptr<QueryNode> PlainMeasureInput(const BaseTableRef &ref, vector<Identifier> &aliases);

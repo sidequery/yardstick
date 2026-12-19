@@ -1,0 +1,143 @@
+# name: test/sql/native_third_temporary.test
+# description: Identify the TEMP consumer by bound output positions across clauses and set arms.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table batch_f as select * from (values (1,10),(1,20),(2,40)) t(y,x);
+
+statement ok
+create view batch_m as select y,sum(x) as measure r from batch_f;
+
+statement ok
+set allow_parser_override_extension='strict';
+
+# T10. Validate all consumers before letting a CTAS run.
+statement error
+create temp view tmp as select y,sum(x) as measure rev from batch_f;
+create table dest1 as select y,aggregate(rev) as value from tmp;
+select columns('^r$')+1 from tmp q(yr,r);
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from batch_f;
+create table dest2 as select y,aggregate(rev) as value from tmp;
+select y from tmp union all select rev from tmp;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from batch_f;
+create table dest3 as select y,aggregate(rev) as value from tmp;
+select yr from tmp q(yr,r) where r>5;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from batch_f;
+create table dest4 as select aggregate(r) as total from tmp cross join batch_m;
+----
+TEMPORARY AS MEASURE views must be used
+
+statement ok
+create temp view tmp as select *,sum(x) as measure rev from batch_f;
+create table batch_star_result as select columns('^r$') from tmp q(yr,xx,r);
+
+query I
+select r from batch_star_result;
+----
+70
+
+statement error
+create temp view tmp as select *,sum(x) as measure rev from batch_f;
+create table dest5 as select * exclude(r) from tmp q(yr,xx,r);
+----
+TEMPORARY AS MEASURE views must be used
+
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from batch_f;
+create table batch_pattern as select q.* ilike 'R%' from tmp q(yr,r);
+
+query I
+select r from batch_pattern;
+----
+70
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from batch_f;
+create table dest7 as select y,aggregate(rev) as value from tmp;
+select * like 'rev' from tmp;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from batch_f;
+create table dest8 as select * glob 'y' from tmp;
+----
+TEMPORARY AS MEASURE views must be used
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from batch_f;
+create table dest9 as select y,aggregate(rev) as value from tmp;
+select q from tmp q;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from batch_f;
+create table dest10 as select y,aggregate(rev) as value from tmp;
+select tmp['rev'] from tmp;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from batch_f;
+create table dest11 as select y,aggregate(rev) as value from tmp;
+select 1 from tmp where exists(select 1 from (values(42)) t(j) where tmp.rev>10);
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from batch_f;
+create table dest12 as select y,aggregate(rev) as value from tmp;
+select rev from (table tmp) q;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from batch_f;
+create table dest13 as select tmp['y'] from tmp;
+----
+TEMPORARY AS MEASURE views must be used
+
+statement ok
+set yardstick_definition_table='temp.main.batch_defs';
+
+statement error
+create temp view tmp as select *,sum(x) as measure rev from batch_f;
+create table dest6 as select * exclude(r) from tmp q(yr,xx,r);
+----
+TEMPORARY AS MEASURE views must be used
+
+statement ok
+create temp view tmp as select *,sum(x) as measure rev from batch_f;
+create table batch_stored_result as select columns('^r$') from tmp q(yr,xx,r);
+
+query I
+select r from batch_stored_result;
+----
+70
+
+query I
+select count(*) from duckdb_tables() where table_name like 'dest%';
+----
+0
+
+query I
+select count(*) from duckdb_views() where view_name='tmp';
+----
+0
