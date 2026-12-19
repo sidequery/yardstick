@@ -1,0 +1,112 @@
+# name: test/sql/definition_ducklake_transactions.test
+# description: DuckLake metadata connections must not recursively read the definition store.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require-env YARDSTICK_DUCKLAKE_EXTENSION
+
+require yardstick
+
+require parquet
+
+require skip_reload
+
+statement ok
+LOAD '{YARDSTICK_DUCKLAKE_EXTENSION}';
+
+statement ok
+SET threads=1;
+
+statement ok
+SET ducklake_max_retry_count=2;
+
+statement ok
+ATTACH 'ducklake::memory:' AS guard_lake (DATA_PATH '{TEST_DIR}/guard_lake');
+
+statement ok
+CREATE TABLE lake_facts AS SELECT 7 AS amount;
+
+statement ok
+SET yardstick_definition_table='guard_lake.main.defs';
+
+statement ok peer
+SET yardstick_definition_table='guard_lake.main.defs';
+
+statement ok peer
+SET max_execution_time=10000;
+
+# Both sessions see an absent table. Conflict detection occurs on COMMIT,
+# when the metadata connection must be able to execute its own SQL directly.
+statement ok
+BEGIN;
+
+statement ok peer
+BEGIN;
+
+statement ok
+CREATE VIEW lake_v AS SELECT SUM(amount) AS MEASURE total FROM lake_facts;
+
+statement ok peer
+CREATE VIEW lake_v AS SELECT SUM(amount * 2) AS MEASURE total FROM lake_facts;
+
+statement ok
+COMMIT;
+
+statement error peer
+COMMIT;
+----
+Transaction conflict
+
+query I peer
+SELECT AGGREGATE(total) FROM lake_v;
+----
+7
+
+# In an existing store a stale writer can verify its private guard update
+# and read its own replacement, but its changes must not survive commit.
+statement ok peer
+BEGIN;
+
+query I peer
+SELECT AGGREGATE(total) FROM lake_v;
+----
+7
+
+statement ok
+CREATE OR REPLACE VIEW lake_v AS SELECT SUM(amount * 3) AS MEASURE total FROM lake_facts;
+
+statement ok peer
+DROP VIEW lake_v;
+
+statement ok peer
+CREATE VIEW lake_v AS SELECT SUM(amount * 4) AS MEASURE total FROM lake_facts;
+
+query I peer
+SELECT AGGREGATE(total) FROM lake_v;
+----
+28
+
+statement error peer
+COMMIT;
+----
+Transaction conflict
+
+query I peer
+SELECT AGGREGATE(total) FROM lake_v;
+----
+21
+
+statement ok peer
+CREATE OR REPLACE VIEW lake_v AS SELECT SUM(amount * 5) AS MEASURE total FROM lake_facts;
+
+query I
+SELECT AGGREGATE(total) FROM lake_v;
+----
+35
+
+statement ok peer
+RESET yardstick_definition_table;
+
+statement ok
+RESET yardstick_definition_table;

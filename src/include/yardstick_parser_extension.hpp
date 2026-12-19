@@ -71,23 +71,8 @@ struct YardstickParserExtension : public ParserExtension {
     }
 };
 
-// Container for parsed statement (passed between parse and bind phases)
-struct YardstickParseData : ParserExtensionParseData {
-    unique_ptr<SQLStatement> statement;
-
-    unique_ptr<ParserExtensionParseData> Copy() const override {
-        return make_uniq_base<ParserExtensionParseData, YardstickParseData>(
-            statement->Copy());
-    }
-    string ToString() const override { return "YardstickParseData"; }
-    YardstickParseData(unique_ptr<SQLStatement> statement)
-        : statement(std::move(statement)) {}
-};
-
-#if YARDSTICK_GRAMMAR_EXTENSION
-struct YardstickTemporaryBatch {
-    vector<string> view_names;
-};
+// Pointer identity links statements belonging to the same temporary scope.
+struct YardstickTemporaryBatch {};
 
 // Column-list declarations and temporary metadata use bind-time lifecycle handling.
 struct YardstickDeferredParseData : ParserExtensionParseData {
@@ -106,7 +91,6 @@ struct YardstickDeferredParseData : ParserExtensionParseData {
     }
     string ToString() const override { return sql; }
 };
-#endif
 
 // State stored in ClientContext between parse and bind
 class YardstickState : public ClientContextState {

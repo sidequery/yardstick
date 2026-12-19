@@ -206,7 +206,13 @@ Yardstick does not maintain a separate durable copy or a TTL cache. Simple queri
 that directly read native tables skip the definitions scan. Prepared semantic
 queries rebind so replacements and drops are visible on subsequent executions.
 
-`RESET yardstick_definition_table` restores the existing in-memory catalog behavior.
+`RESET yardstick_definition_table` returns to the in-memory catalog. Each native
+view version carries its own measure definitions for the lifetime of that
+database instance. Use a definitions table to keep them across restarts.
+
+The `yardstick(sql)` table function accepts one SELECT and reads the caller's
+transaction, including temporary objects and uncommitted rows. Run DDL and
+writes directly on the connection.
 
 On DuckDB 1.5+, queries containing `AGGREGATE()` are automatically intercepted by the extension's parser override, so no special prefix is needed. On older versions, the `SEMANTIC` prefix is still supported as a fallback.
 

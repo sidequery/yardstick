@@ -57,12 +57,6 @@ pub struct MeasureView {
 static MEASURE_VIEWS: Lazy<Mutex<HashMap<String, MeasureView>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-#[derive(Clone, Default)]
-pub(crate) struct MeasureNamespace {
-    views: HashMap<String, MeasureView>,
-    changed: HashSet<String>,
-}
-
 #[derive(Clone)]
 enum MeasureOverlayEntry {
     Temporary(Option<MeasureView>),
@@ -72,48 +66,18 @@ enum MeasureOverlayEntry {
 thread_local! {
     // Configured definition stores hydrate only the current binding. Never
     // publish these entries to the legacy, process-global namespace.
-    static MEASURE_VIEW_NAMESPACES: RefCell<Vec<MeasureNamespace>> =
+    static MEASURE_VIEW_NAMESPACES: RefCell<Vec<HashMap<String, MeasureView>>> =
         const { RefCell::new(Vec::new()) };
     static MEASURE_VIEW_OVERLAYS: RefCell<Vec<HashMap<String, MeasureOverlayEntry>>> =
         const { RefCell::new(Vec::new()) };
 }
 
 pub fn push_measure_view_namespace() {
-    MEASURE_VIEW_NAMESPACES.with(|namespaces| namespaces.borrow_mut().push(MeasureNamespace::default()));
+    MEASURE_VIEW_NAMESPACES.with(|namespaces| namespaces.borrow_mut().push(HashMap::new()));
 }
 
 pub fn pop_measure_view_namespace() {
     MEASURE_VIEW_NAMESPACES.with(|namespaces| { namespaces.borrow_mut().pop(); });
-}
-
-// The session owns the last successful statement's state. Work on a private
-// copy so a failed binder can discard all changes without undoing other writers.
-pub(crate) fn begin_catalog_binding(previous: Option<&MeasureNamespace>) {
-    let working = previous.cloned().unwrap_or_else(|| MeasureNamespace {
-        views: MEASURE_VIEWS.lock().unwrap().clone(),
-        changed: HashSet::new(),
-    });
-    MEASURE_VIEW_NAMESPACES.with(|stack| stack.borrow_mut().push(working));
-}
-
-pub(crate) fn end_catalog_binding() -> MeasureNamespace {
-    MEASURE_VIEW_NAMESPACES.with(|stack| stack.borrow_mut().pop().expect("active catalog binding"))
-}
-
-pub(crate) fn commit_catalog_binding(namespace: MeasureNamespace) {
-    if namespace.changed.is_empty() {
-        return;
-    }
-    // Publish the entire write set together, preserving unrelated commits.
-    let mut committed = MEASURE_VIEWS.lock().unwrap();
-    for name in &namespace.changed {
-        remove_measure_view_case_insensitive(&mut committed, name);
-    }
-    for (name, view) in namespace.views {
-        if namespace.changed.contains(&name.to_ascii_lowercase()) {
-            committed.insert(name, view);
-        }
-    }
 }
 
 pub fn rename_measure_view(old_name: &str, new_name: &str) {
@@ -151,7 +115,7 @@ pub fn bypass_measure_view_overlay(name: &str) {
 // Return owned data: callers may invoke parser callbacks, including nested
 // lookups, without holding either the global mutex or a thread-local borrow.
 fn measure_views_snapshot() -> HashMap<String, MeasureView> {
-    let permanent = MEASURE_VIEW_NAMESPACES.with(|namespaces| namespaces.borrow().last().map(|ns| ns.views.clone()))
+    let permanent = MEASURE_VIEW_NAMESPACES.with(|namespaces| namespaces.borrow().last().cloned())
         .unwrap_or_else(|| MEASURE_VIEWS.lock().unwrap().clone());
     if MEASURE_VIEW_OVERLAYS.with(|overlays| overlays.borrow().iter().all(HashMap::is_empty)) {
         return permanent;
@@ -190,9 +154,7 @@ fn write_measure_view(name: &str, view: Option<MeasureView>) {
     if !scoped {
         let namespaced = MEASURE_VIEW_NAMESPACES.with(|namespaces| {
             let mut namespaces = namespaces.borrow_mut();
-            let Some(namespace) = namespaces.last_mut() else { return false; };
-            namespace.changed.insert(name.to_ascii_lowercase());
-            let views = &mut namespace.views;
+            let Some(views) = namespaces.last_mut() else { return false; };
             remove_measure_view_case_insensitive(views, name);
             if let Some(view) = view.clone() {
                 views.insert(view.view_name.clone(), view);
@@ -208,6 +170,15 @@ fn write_measure_view(name: &str, view: Option<MeasureView>) {
             views.insert(view.view_name.clone(), view);
         }
     }
+}
+
+pub(crate) fn import_measure_view(key: &str, mut view: MeasureView) {
+    view.view_name = key.to_owned();
+    MEASURE_VIEW_NAMESPACES.with(|stack| {
+        if let Some(views) = stack.borrow_mut().last_mut() {
+            views.insert(key.to_owned(), view);
+        }
+    });
 }
 
 const DEFAULT_CONTEXT_MARKER: &str = "/*YARDSTICK_DEFAULT*/";
@@ -643,14 +614,11 @@ pub fn has_implicit_measure_refs(sql: &str) -> bool {
 }
 
 fn has_implicit_query_refs(sql: &str) -> bool {
-    let known_measures = known_measure_names();
-    if known_measures.is_empty() {
-        return false;
-    }
-
+    // Parsing resolves native table references in the caller's snapshot.
+    // A new binding can have an empty namespace until this lookup.
     let info = match parser_ffi::parse_select(sql) {
         Ok(info) => info,
-        Err(_) => return has_implicit_measure_refs_fallback(sql, &known_measures),
+        Err(_) => return has_implicit_measure_refs_fallback(sql, &known_measure_names()),
     };
 
     let (by_qualifier, any_measure) = measure_columns_for_query_tables(&info);
@@ -2848,7 +2816,13 @@ fn top_level_parenthesized_insert_query_body_range(sql: &str) -> Option<(usize, 
     }
 
     let mut idx = insert_pos + "INSERT".len();
+    // A scalar subquery in an unparenthesized SELECT is an expression,
+    // even when it is the first parenthesis after the target columns.
+    let source = find_first_top_level_keyword(sql, idx, &["SELECT", "WITH", "VALUES"]);
     while let Some(open_pos) = find_top_level_open_paren(sql, idx) {
+        if source.is_some_and(|start| start < open_pos) {
+            return None;
+        }
         let close_pos = find_matching_paren_sql(sql, open_pos)?;
         let body_start = skip_ws_and_comments(sql, open_pos + 1);
         if matches_keyword_at(&upper, body_start, "SELECT")
@@ -4646,7 +4620,7 @@ fn qualify_where_for_inner_with_dimensions(
 
             let keywords = [
                 "AND", "OR", "NOT", "IN", "IS", "AS", "NULL", "TRUE", "FALSE", "LIKE", "BETWEEN",
-                "EXISTS", "CASE", "WHEN", "THEN", "ELSE", "END",
+                "EXISTS", "CASE", "WHEN", "THEN", "ELSE", "END", "DISTINCT", "FROM",
             ];
             let is_keyword = !quoted && keywords.iter().any(|kw| kw.eq_ignore_ascii_case(&ident));
             let is_type_context = previous_was_as || result.trim_end().ends_with("::");
@@ -6310,9 +6284,13 @@ fn context_equality_value(predicate: &str, dimension: &str, outer_alias: Option<
         return context_equality_value(&predicate[..position], dimension, outer_alias)
             .or_else(|| context_equality_value(&predicate[position + "AND".len()..], dimension, outer_alias));
     }
-    let position = find_top_level_keyword(predicate, "=", 0)?;
+    // DuckDB's rendered expression uses canonical spacing for both equality
+    // operators. The native proof below still requires a constant operand.
+    let (position, operator) = ["=", "IS NOT DISTINCT FROM"].into_iter().find_map(|operator| {
+        find_top_level_keyword(predicate, operator, 0).map(|position| (position, operator))
+    })?;
     let left = predicate[..position].trim();
-    let right = predicate[position + 1..].trim();
+    let right = predicate[position + operator.len()..].trim();
     for (candidate, value) in [(left, right), (right, left)] {
         let Some((qualifier, _)) = parse_simple_measure_ref(candidate) else { continue };
         let qualifier_matches = qualifier.as_deref().is_none_or(|qualifier| {
@@ -6909,6 +6887,7 @@ fn is_warning_identifier_keyword(ident: &str) -> bool {
         "LIKE",
         "BETWEEN",
         "EXISTS",
+        "DISTINCT",
         "FROM",
         "CASE",
         "WHEN",
@@ -8644,7 +8623,11 @@ fn expand_aggregate_query_impl(sql: &str, native_scope: bool) -> AggregateExpand
     // If no GROUP BY, add explicit GROUP BY with dimension columns from original SQL
     // (GROUP BY ALL doesn't work reliably with scalar subqueries mixed with aggregates)
     let has_group_by = if native_scope {
-        parser_ffi::parse_select(&result_sql).map(|info| info.has_group_by).unwrap_or(false)
+        // A binding probe can fail on a missing input or on an intermediate
+        // grouping marker. Never append a second GROUP BY in that case.
+        parser_ffi::parse_select(&join_context_sql)
+            .map(|info| info.has_group_by)
+            .unwrap_or_else(|_| has_top_level_group_by(&join_context_sql))
     } else {
         has_top_level_group_by(aggregate_context_sql(&result_sql))
     };
@@ -10048,6 +10031,14 @@ FROM orders"#;
 
         assert!(context_sql.trim_start().starts_with("SELECT region"));
         assert!(warning.contains("year"));
+    }
+
+    #[test]
+    fn insert_keeps_outer_grouping_after_scalar_measure_expansion() {
+        let sql = "INSERT INTO dst (region, total) SELECT region, (SELECT SUM(x) FROM facts) \
+                   FROM sales_v GROUP BY region";
+        assert!(has_top_level_group_by(aggregate_context_sql(sql)));
+        assert_eq!(extract_group_by_columns(aggregate_context_sql(sql)), vec!["region"]);
     }
 
     #[test]

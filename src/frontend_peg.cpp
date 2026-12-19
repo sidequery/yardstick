@@ -1,4 +1,5 @@
 #include "frontend_peg.hpp"
+#include "definition_store.hpp"
 #include "yardstick_parser_compat.hpp"
 #include "measure_windows.hpp"
 
@@ -838,6 +839,14 @@ YardstickCreateViewInfo *FindNativeYardstickMeasures(const char *sql_p) {
                 auto &alias = view.aliases[i];
                 // Only metadata receives the new SELECT aliases. Executable SQL
                 // keeps the header and original aliases used by GROUP BY/HAVING.
+                // A star probe qualifies columns with catalog.schema.table.
+                // Recomputed dimensions read the same input under an inner alias.
+                if (has_star && select.from_table->type == TableReferenceType::BASE_TABLE &&
+                    projection->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+                    projection->Cast<ColumnRefExpression>().ColumnNames().size() == 4) {
+                    metadata.select_list[i] =
+                        make_uniq<ColumnRefExpression>(projection->Cast<ColumnRefExpression>().GetColumnName());
+                }
                 metadata.select_list[i]->SetAlias(alias);
                 if (declaration != capture.measures.end()) {
                     declaration->name = alias.GetIdentifierName();
@@ -1143,7 +1152,8 @@ bool PivotSourceColumnIsMeasure(const TableRef &source, const Identifier &column
             return from_projection(*found->second->query_node, found->second->aliases, i - 1);
         }
     }
-    auto name = base.Table().GetIdentifierName();
+    auto name = YardstickStoredRelationName(base);
+    if (name.empty()) name = base.Table().GetIdentifierName();
     auto column_name = column.GetIdentifierName();
     bool found_measure = yardstick_is_measure_column(name.c_str(), column_name.c_str());
     if (found_measure && origin) {

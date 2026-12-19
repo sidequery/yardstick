@@ -1,0 +1,194 @@
+# name: test/sql/definition_guard_transactions.test
+# description: Definition guard initialization, read-your-writes, competing DDL and fresh retries
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+SET threads=1;
+
+statement ok
+ATTACH ':memory:' AS guard_store;
+
+statement ok
+CREATE TABLE guard_facts AS SELECT 7 AS amount;
+
+statement ok
+SET yardstick_definition_table='guard_store.main.defs';
+
+statement ok peer
+SET yardstick_definition_table='guard_store.main.defs';
+
+# The first rollback removes the physical table, guard and definition together.
+statement ok
+BEGIN;
+
+statement ok
+CREATE VIEW guard_v AS SELECT SUM(amount) AS MEASURE total FROM guard_facts;
+
+statement error peer
+CREATE VIEW guard_v AS SELECT SUM(amount * 9) AS MEASURE total FROM guard_facts;
+----
+conflict
+
+query I
+SELECT AGGREGATE(total) FROM guard_v;
+----
+7
+
+statement ok
+ROLLBACK;
+
+query I peer
+SELECT count(*) FROM duckdb_tables() WHERE database_name='guard_store' AND table_name='defs';
+----
+0
+
+# REPLACE must see the preceding INSERT, rotate the guard again, and modify
+# the one existing row. A stale second scan would insert a duplicate.
+statement ok
+BEGIN;
+
+statement ok
+CREATE VIEW guard_v AS SELECT SUM(amount) AS MEASURE total FROM guard_facts;
+
+statement ok
+SET VARIABLE first_guard = (SELECT definition_sql FROM guard_store.main.defs WHERE view_name='');
+
+statement ok
+CREATE OR REPLACE VIEW Guard_V AS SELECT SUM(amount * 2) AS MEASURE total FROM guard_facts;
+
+query II
+SELECT count(*) FILTER (WHERE view_name='' AND definition_sql<>getvariable('first_guard')),
+       count(*) FILTER (WHERE lower(view_name)='guard_v') FROM guard_store.main.defs;
+----
+1	1
+
+query I
+SELECT AGGREGATE(total) FROM guard_v;
+----
+14
+
+statement ok
+COMMIT;
+
+# The peer pins the old snapshot. The winner drops and recreates the same
+# name, so checking existence alone cannot detect the stale DROP.
+statement ok peer
+BEGIN;
+
+query I peer
+SELECT AGGREGATE(total) FROM guard_v;
+----
+14
+
+statement ok
+BEGIN;
+
+statement ok
+DROP VIEW guard_v;
+
+statement ok
+CREATE VIEW guard_v AS SELECT SUM(amount * 3) AS MEASURE total FROM guard_facts;
+
+query I
+SELECT AGGREGATE(total) FROM guard_v;
+----
+21
+
+query I peer
+SELECT AGGREGATE(total) FROM guard_v;
+----
+14
+
+statement ok
+COMMIT;
+
+query I peer
+SELECT AGGREGATE(total) FROM guard_v;
+----
+14
+
+statement error peer
+DROP VIEW guard_v;
+----
+Conflict
+
+statement ok peer
+ROLLBACK;
+
+query I peer
+SELECT AGGREGATE(total) FROM guard_v;
+----
+21
+
+# A fresh transaction can now drop and recreate. A simultaneous REPLACE
+# must conflict even though the first writer is rolling back afterwards.
+statement ok peer
+BEGIN;
+
+statement ok peer
+DROP VIEW guard_v;
+
+statement ok peer
+CREATE VIEW guard_v AS SELECT SUM(amount * 4) AS MEASURE total FROM guard_facts;
+
+query I peer
+SELECT AGGREGATE(total) FROM guard_v;
+----
+28
+
+statement ok
+SET VARIABLE committed_guard = (SELECT definition_sql FROM guard_store.main.defs WHERE view_name='');
+
+statement error
+CREATE OR REPLACE VIEW guard_v AS SELECT SUM(amount * 5) AS MEASURE total FROM guard_facts;
+----
+Conflict
+
+statement ok peer
+ROLLBACK;
+
+query I
+SELECT count(*) FROM guard_store.main.defs WHERE view_name='' AND definition_sql=getvariable('committed_guard');
+----
+1
+
+query I
+SELECT AGGREGATE(total) FROM guard_v;
+----
+21
+
+statement ok
+CREATE OR REPLACE VIEW guard_v AS SELECT SUM(amount * 5) AS MEASURE total FROM guard_facts;
+
+query I peer
+SELECT AGGREGATE(total) FROM guard_v;
+----
+35
+
+# The internal appender INSERT bypass must leave ordinary INSERTs that
+# reference stored definitions on the semantic path.
+statement ok
+CREATE TEMP TABLE guard_results(total INTEGER);
+
+statement ok
+INSERT INTO guard_results SELECT total FROM guard_v;
+
+statement ok
+INSERT INTO guard_results SELECT AGGREGATE(total) FROM guard_v;
+
+query I
+SELECT total FROM guard_results;
+----
+35
+35
+
+statement ok peer
+RESET yardstick_definition_table;
+
+statement ok
+RESET yardstick_definition_table;
+
+statement ok
+RESET threads;

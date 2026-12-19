@@ -1,6 +1,8 @@
 ------------------------- MODULE CatalogIsolation -------------------------
 EXTENDS FiniteSets, Naturals
 
+\* Historical comparison of the two in-memory map protocols. See
+\* CatalogLifecycle for native version ownership and non-atomic callbacks.
 \* DuckDB 2.0 deferred binding, yardstick_definition_table unset. Excludes
 \* parser-only paths, earlier DuckDB releases and temporary shadows. Each
 \* transaction may replace one of two existing views, preserving its schema

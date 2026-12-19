@@ -1,23 +1,27 @@
 ----------------------- MODULE DefinitionResolution -----------------------
 \* One SQL PREPARE of an unqualified measure view. Two definition tables
-\* share an attachment and hold distinguishable definitions of the same
-\* name. There is no same-name native permanent view. RESET must therefore
-\* see either the session TEMP view or a binding error, never a stored row.
-CONSTANT RequireRebind
+\* share an attachment. RESET selects the native catalog. A name can move
+\* between native and stored definitions by dropping the native view first.
+\* Exclude simultaneous native permanent and configured store collisions.
+CONSTANTS RequireRebind, KeepSemanticBody
 Stores == {"A", "B"}
-Versions(s) == IF s = "A" THEN {"a0", "a1", "missing"} ELSE {"b0", "missing"}
+Namespaces == Stores \cup {"reset"}
+Versions(s) == CASE s = "A" -> {"a0", "a1", "missing"}
+                 [] s = "B" -> {"b0", "missing"}
+                 [] s = "reset" -> {"native0", "native1", "missing"}
 
 VARIABLES committed, selected, shadow, txn, visible, prepared, execution
 Idle == [active |-> FALSE, rows |-> [s \in {} |-> "missing"], dirty |-> FALSE]
 NoQuery == [actual |-> "idle", expected |-> "idle"]
 
 Init ==
-    /\ committed = [s \in Stores |-> IF s = "A" THEN "a0" ELSE "b0"]
-    /\ selected = "A"
+    /\ selected \in {"A", "reset"}
+    /\ committed = [A |-> "a0", B |-> "b0",
+                     reset |-> IF selected = "reset" THEN "native0" ELSE "missing"]
     /\ shadow = FALSE
     /\ txn = Idle
     /\ visible = committed
-    /\ prepared = "none"
+    /\ prepared = [version |-> "none", semantic |-> TRUE]
     /\ execution = NoQuery
 
 \* DefinitionScope reads the caller's transaction and hydrates a fresh
@@ -27,16 +31,15 @@ Init ==
 Hydrate == IF txn.active THEN txn.rows ELSE committed
 StoredKey == selected \in Stores /\ ~shadow
 Bind == IF StoredKey THEN Hydrate[selected]
-        ELSE IF shadow THEN "temp" ELSE "missing"
+        ELSE IF shadow THEN "temp" ELSE Hydrate["reset"]
 
 \* Reference model: maintain the reader's visible rows incrementally on
 \* write and transaction events, independently of the binder's row source.
-Expected == CASE shadow -> "temp"
-              [] ~shadow /\ selected = "reset" -> "missing"
-              [] OTHER -> visible[selected]
+Expected == IF shadow THEN "temp" ELSE visible[selected]
 
 SwitchStore ==
-    /\ selected' \in Stores \cup {"reset"}
+    /\ selected' \in Namespaces
+    /\ selected' = "reset" \/ (Hydrate["reset"] = "missing" /\ committed["reset"] = "missing")
     /\ UNCHANGED <<committed, shadow, txn, visible, prepared, execution>>
 
 \* Session TEMP DDL in autocommit. TemporaryViews covers its rollback.
@@ -64,7 +67,7 @@ OtherCommit ==
 LocalWrite ==
     /\ txn.active
     /\ txn.dirty \/ txn.rows = committed
-    /\ selected \in Stores /\ ~shadow
+    /\ ~shadow
     /\ \E v \in Versions(selected) :
           /\ txn' = [txn EXCEPT !.dirty = TRUE, !.rows[selected] = v]
           /\ visible' = [visible EXCEPT ![selected] = v]
@@ -77,20 +80,23 @@ EndRead(commit) ==
     /\ txn' = Idle
     /\ UNCHANGED <<selected, shadow, prepared, execution>>
 
-\* PREPARE is routed through YardstickDefinitionStatement while configured.
-\* DuckDB's SQL EXECUTE re-plans a copy without changing the original
-\* entry. The negative control suppresses always_require_rebind, allowing
-\* reuse without other invalidation (e.g. definition DML).
+\* SQL EXECUTE re-plans a copy without changing the original entry.
+\* Two failure modes are distinct: skipping the rebind, and rebinding
+\* SQL that had already expanded the original measure at PREPARE time.
 Prepare ==
-    /\ selected \in Stores
     /\ Bind # "missing"
-    /\ prepared' = Bind
+    /\ prepared' = [version |-> Bind, semantic |-> selected \in Stores \/ KeepSemanticBody]
     /\ UNCHANGED <<committed, selected, shadow, txn, visible, execution>>
 
+\* Rebinding even expanded SQL rejects a missing FROM source. If a new
+\* definition exists, the old expanded aggregate is still baked into it.
+ExecuteVersion ==
+    IF ~RequireRebind THEN prepared.version
+    ELSE IF prepared.semantic \/ Bind = "missing" THEN Bind ELSE prepared.version
+
 BindExecute ==
-    /\ prepared # "none"
-    /\ execution' = [actual |-> IF RequireRebind THEN Bind ELSE prepared,
-                     expected |-> Expected]
+    /\ prepared.version # "none"
+    /\ execution' = [actual |-> ExecuteVersion, expected |-> Expected]
     /\ UNCHANGED <<committed, selected, shadow, txn, visible, prepared>>
 
 ReturnResult ==

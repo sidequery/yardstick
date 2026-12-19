@@ -59,14 +59,29 @@ struct YardstickDefinitionParseData : ParserExtensionParseData {
 void RegisterYardstickDefinitionStore(DBConfig &config);
 BoundStatement BindYardstickDefinitionStatement(ClientContext &context, Binder &binder,
                                                 const YardstickDefinitionParseData &data,
-                                                ParserExtensionInfo *parser_info);
+                                                ParserExtensionInfo *parser_info, bool plan_only = false);
 // Preserve legacy behavior when another session enabled parser routing but
 // this session has no configured store.
 BoundStatement BindYardstickUnstoredStatement(ClientContext &context, Binder &binder,
-                                             const string &sql, const ParserOptions &options);
+                                             const string &sql, const ParserOptions &options, bool plan_only);
 
 // Supply a unique query-local measure key, retaining the SQL table alias.
 string YardstickStoredRelationName(const BaseTableRef &ref);
+
+// In-memory definitions live with the native view version. Import them into
+// Rust only for the duration of the binder resolving the reference.
+class NativeCatalogBinding {
+public:
+    explicit NativeCatalogBinding(ClientContext &context);
+    ~NativeCatalogBinding();
+    NativeCatalogBinding(const NativeCatalogBinding &) = delete;
+    NativeCatalogBinding &operator=(const NativeCatalogBinding &) = delete;
+private:
+    ClientContext *previous;
+    bool active;
+};
+bool HasCatalogReference(const string &sql);
+void AttachMeasureDefinition(BoundStatement &bound, const string &name);
 
 class YardstickTemporaryDefinitionScope {
 public:

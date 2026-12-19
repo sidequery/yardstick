@@ -1,0 +1,144 @@
+# name: test/sql/native_catalog_snapshot.test
+# description: Measure definitions follow the visible DuckDB catalog version.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE snapshot_data(i INTEGER);
+
+statement ok
+INSERT INTO snapshot_data VALUES (7);
+
+statement ok
+CREATE VIEW snapshot_v(i, total) AS SELECT *, SUM(i) AS MEASURE m FROM snapshot_data;
+
+# Pin the database with an ordinary table read before any semantic binding.
+statement ok reader
+BEGIN;
+
+query I reader
+SELECT i FROM snapshot_data;
+----
+7
+
+statement ok
+CREATE OR REPLACE VIEW snapshot_v(i, total) AS SELECT *, SUM(i * 2) AS MEASURE m FROM snapshot_data;
+
+query I reader
+SELECT AGGREGATE(total) FROM snapshot_v;
+----
+7
+
+statement ok reader
+COMMIT;
+
+query I reader
+SELECT AGGREGATE(total) FROM snapshot_v;
+----
+14
+
+# Immediate mode pins the snapshot even without a prior table read. Replacing
+# the same name twice must publish the last expression and retain old readers.
+statement ok
+SET immediate_transaction_mode = true;
+
+statement ok reader
+BEGIN;
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE VIEW snapshot_v(i, total) AS SELECT *, SUM(i * 3) AS MEASURE m FROM snapshot_data;
+
+statement ok
+CREATE OR REPLACE VIEW snapshot_v(i, total) AS SELECT *, SUM(i * 4) AS MEASURE m FROM snapshot_data;
+
+query I
+SELECT AGGREGATE(total) FROM snapshot_v;
+----
+28
+
+statement ok
+COMMIT;
+
+query I reader
+SELECT AGGREGATE(total) FROM snapshot_v;
+----
+14
+
+statement ok reader
+COMMIT;
+
+statement ok
+RESET immediate_transaction_mode;
+
+query I reader
+SELECT AGGREGATE(total) FROM snapshot_v;
+----
+28
+
+# A failing binder must not publish a speculative definition, or erase an
+# earlier successful replacement in the same transaction.
+statement ok
+SET default_transaction_invalidation_policy = 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE';
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE VIEW snapshot_v(i, total) AS SELECT *, SUM(i * 5) AS MEASURE m FROM snapshot_data;
+
+statement error
+CREATE OR REPLACE VIEW snapshot_v AS SELECT unknown_dimension, SUM(i * 6) AS MEASURE total FROM snapshot_data;
+----
+unknown_dimension
+
+query I
+SELECT AGGREGATE(total) FROM snapshot_v;
+----
+35
+
+query I reader
+SELECT AGGREGATE(total) FROM snapshot_v;
+----
+28
+
+statement ok
+ROLLBACK;
+
+statement ok
+RESET default_transaction_invalidation_policy;
+
+query I
+SELECT AGGREGATE(total) FROM snapshot_v;
+----
+28
+
+# A DROP must not erase a definition still visible to an old snapshot.
+statement ok reader
+BEGIN;
+
+query I reader
+SELECT i FROM snapshot_data;
+----
+7
+
+statement ok
+DROP VIEW snapshot_v;
+
+query I reader
+SELECT AGGREGATE(total) FROM snapshot_v;
+----
+28
+
+statement ok reader
+COMMIT;
+
+statement error reader
+SELECT AGGREGATE(total) FROM snapshot_v;
+----
+snapshot_v

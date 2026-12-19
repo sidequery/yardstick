@@ -1,126 +1,133 @@
 --------------------------- MODULE TemporaryViews ---------------------------
-EXTENDS Naturals, Sequences
+\* DeferredMeasureCatalogState in src/yardstick_extension.cpp. One session,
+\* one name, a permanent fallback, two distinguishable simple TEMP versions.
+\* Observe view definitions, abstract away OIDs and non-view objects.
+\* RetryLocal = TRUE replays even an aborted transaction's own cleanup.
+CONSTANTS RetryLocal, ExpireOnRollback
 
-\* DeferredMeasureCatalogState in src/yardstick_extension.cpp. One connection,
-\* one name with a permanent fallback. "absent" reveals it, "plain" masks it,
-\* "session" is a header/star measure and "batch" is a simple TEMP measure.
-\* Compare definition contents. Ignore OIDs, conflicting non-view objects,
-\* invalidated transactions, and transaction control inside a two-query batch.
-\* RetryLocal = TRUE replays even the aborted transaction's own cleanups.
-CONSTANT RetryLocal
+SessionViews == {"plain", "session"}
+SimpleViews == {"batch1", "batch2"}
+Writes == SessionViews \cup SimpleViews \cup {"absent"}  \* absent = DROP
+NoShadow == [overlay |-> "none", native |-> "none"]
+NoTx == [mode |-> "none", native |-> "none", replay |-> "none",
+         shadow |-> NoShadow, sameBatch |-> FALSE, base |-> "none", top |-> "none"]
 
-SessionValues == {"absent", "plain", "session"}
-Writes == SessionValues \cup {"batch"}  \* absent = DROP
-NoBatch == [overlay |-> "none", native |-> "none"]
-NoTx == [mode |-> "none", native |-> "none", desired |-> "none"]
+VARIABLES phase, tx, native, overlay, pending, undo, shadow, cleanup, op, outcome,
+          base, top
+vars == <<phase, tx, native, overlay, pending, undo, shadow, cleanup, op, outcome,
+          base, top>>
 
-VARIABLES phase, tx, desired, native, overlay, pending, undo, batch, queue, op, ok
-vars == <<phase, tx, desired, native, overlay, pending, undo, batch, queue, op, ok>>
-
-\* desired is the reference session state, changed only by successful session
-\* DDL and transaction rollback. native is DuckDB's transactional TEMP catalog.
+\* Independent scope oracle: session DDL changes base, simple declarations
+\* change top. Dropping the shadow reveals the permanent view until batch end.
+Visible == IF top = "none" THEN base ELSE top
 Init ==
     /\ phase = "next" /\ tx = NoTx
-    /\ desired = "absent" /\ native = "absent" /\ overlay = "absent"
-    /\ pending = "none" /\ undo = "none" /\ batch = NoBatch
-    /\ queue = <<>> /\ op = "none" /\ ok = TRUE
+    /\ native = "absent" /\ overlay = "absent"
+    /\ base = "absent" /\ top = "none"
+    /\ pending = "none" /\ undo = "none" /\ shadow = NoShadow
+    /\ cleanup = "none" /\ op = "none" /\ outcome = "ok"
 
-\* QueryBegin applies outstanding snapshots in order before the binder runs.
-\* With one view name, only the final unapplied snapshot determines the value.
-\* Each cleanup remembers if it originated in the still-open transaction.
+\* TransactionBegin checkpoints the outstanding cleanup and the current
+\* batch. QueryBegin applies the cleanup in the caller's transaction.
 QueryBegin ==
     /\ phase = "next"
     /\ IF tx = NoTx THEN
-          \E mode \in (IF batch = NoBatch THEN {"auto", "explicit"} ELSE {"auto"}):
-              tx' = [mode |-> mode, native |-> native, desired |-> desired]
+          \E mode \in {"auto", "explicit"}:
+              tx' = [mode |-> mode, native |-> native, replay |-> cleanup,
+                     shadow |-> shadow, sameBatch |-> shadow # NoShadow,
+                     base |-> base, top |-> top]
        ELSE tx' = tx
-    /\ LET todo == SelectSeq(queue, LAMBDA c : ~c.applied)
-       IN native' = IF todo = <<>> THEN native ELSE todo[Len(todo)].view
-    /\ queue' = [i \in DOMAIN queue |-> [queue[i] EXCEPT !.applied = TRUE]]
-    /\ phase' = "bind"
-    /\ UNCHANGED <<desired, overlay, pending, undo, batch, op, ok>>
+    /\ native' = IF cleanup = "none" THEN native ELSE cleanup
+    /\ cleanup' = "none" /\ phase' = "bind"
+    /\ UNCHANGED <<overlay, pending, undo, shadow, op, outcome, base, top>>
 
-\* EnterTemporaryBatch and BeginTemporaryChange. An explicit transaction can
-\* contain multiple batches. Bound the outstanding cleanup queue to two.
+\* BeginTemporaryCreate captures the value immediately before the first
+\* simple declaration. Replacements in that batch reuse the same snapshot.
 Bind(action) ==
     /\ phase = "bind"
-    /\ IF batch # NoBatch THEN action = "consume"
-       ELSE action \in Writes /\ (action # "batch" \/ Len(queue) < 2)
+    /\ action = "consume" => shadow # NoShadow
     /\ op' = action
-    /\ batch' = IF action = "batch" THEN [overlay |-> overlay, native |-> native]
-                ELSE batch
+    /\ shadow' = IF action \in SimpleViews /\ shadow = NoShadow
+                 THEN [overlay |-> overlay, native |-> native] ELSE shadow
     /\ pending' = IF action \in Writes THEN overlay ELSE "none"
     /\ undo' = IF action \in Writes /\ undo = "none" THEN overlay ELSE undo
     /\ overlay' = IF action \in Writes THEN action ELSE overlay
     /\ phase' = "execute"
-    /\ UNCHANGED <<tx, desired, native, queue, ok>>
+    /\ UNCHANGED <<tx, native, cleanup, outcome, base, top>>
 
-\* A failed statement leaves no native DDL effects. An explicit transaction
-\* may continue after a recoverable error or roll back on its next query.
-Execute(success) ==
+\* A recoverable failure leaves the transaction usable. Invalidation skips
+\* the next cleanup and forces rollback, even if the caller requests COMMIT.
+Execute(result) ==
     /\ phase = "execute"
-    /\ ok' = success
-    /\ native' = IF success /\ op \in Writes THEN op ELSE native
-    /\ desired' = IF success /\ op \in SessionValues THEN op ELSE desired
+    /\ result = "invalid" => tx.mode = "explicit"
+    /\ outcome' = result
+    /\ native' = IF result = "ok" /\ op \in Writes THEN op ELSE native
+    /\ LET writesBase == op \in SessionViews \/ (op = "absent" /\ top = "none")
+       IN /\ base' = IF result = "ok" /\ writesBase THEN op ELSE base
+          /\ top' = IF result # "ok" \/ writesBase \/ op = "consume" THEN "none" ELSE op
     /\ phase' = "finish"
-    /\ UNCHANGED <<tx, overlay, pending, undo, batch, queue, op>>
+    /\ UNCHANGED <<tx, overlay, pending, undo, shadow, cleanup, op>>
 
-\* Explicit COMMIT / ROLLBACK or a successful read-only autocommit query at
-\* the bind boundary. For autocommit DDL the callback precedes QueryEnd.
-AtBoundary == phase = "bind" /\ batch = NoBatch
+\* A transaction command can occur inside a batch. Autocommit calls its
+\* transaction callback before QueryEnd. A read-only query can also commit
+\* directly at the bind boundary without altering the view.
 ResetTransaction ==
     /\ tx' = NoTx /\ pending' = "none" /\ undo' = "none"
-    /\ phase' = IF AtBoundary THEN "next" ELSE "settled"
-    /\ UNCHANGED <<batch, op, ok>>
+    /\ phase' = IF phase = "finish" THEN "settled" ELSE "next"
+    /\ UNCHANGED <<op, outcome>>
 
 Commit ==
-    /\ AtBoundary \/ (phase = "finish" /\ tx.mode = "auto" /\ ok)
+    /\ phase = "bind" \/ (phase = "finish" /\ tx.mode = "auto" /\ outcome = "ok")
     /\ ResetTransaction
-    /\ queue' = SelectSeq(queue, LAMBDA c : ~c.applied)
-    /\ UNCHANGED <<desired, native, overlay>>
+    /\ UNCHANGED <<cleanup, native, overlay, shadow, base, top>>
 
 Rollback ==
-    /\ (AtBoundary /\ tx.mode = "explicit")
-        \/ (phase = "finish" /\ tx.mode = "auto" /\ ~ok)
+    /\ (phase = "bind" /\ tx.mode = "explicit") \/ phase = "invalid"
+        \/ (phase = "finish" /\ tx.mode = "auto" /\ outcome # "ok")
     /\ ResetTransaction
-    /\ native' = tx.native /\ desired' = tx.desired
-    /\ overlay' = IF undo = "none" THEN overlay ELSE undo
-    \* Retrying a cleanup inherited from a previous commit is necessary.
-    \* Retrying a snapshot created inside the aborted transaction may restore
-    \* a view whose creation has just been rolled back.
-    /\ LET replay == SelectSeq(queue, LAMBDA c : RetryLocal \/ ~c.local)
-       IN queue' = [i \in DOMAIN replay |->
-                      [replay[i] EXCEPT !.applied = FALSE, !.local = FALSE]]
+    /\ native' = tx.native /\ base' = tx.base
+    /\ top' = IF tx.sameBatch THEN tx.top ELSE "none"
+    \* Restore the transaction checkpoint. A previously committed simple
+    \* view is still usable by its batch. If the batch ended during the
+    \* transaction, restore the underlying session view instead.
+    /\ LET expired == tx.shadow # NoShadow /\ ~tx.sameBatch
+           \* Negative control: eagerly clean up a committed producer on
+           \* explicit rollback even though its batch still has a consumer.
+           early == ExpireOnRollback /\ tx.sameBatch /\ phase = "bind" /\ undo # "none"
+           previous == IF undo = "none" THEN overlay ELSE undo
+       IN /\ shadow' = IF expired \/ early THEN NoShadow ELSE tx.shadow
+          /\ cleanup' = IF expired \/ early THEN tx.shadow.native ELSE tx.replay
+          /\ overlay' = IF expired THEN tx.shadow.overlay ELSE previous
 
-\* QueryEnd and RestoreTemporaryBatch. Fold the error cleanup from the bind
-\* catch or rollback callback into this step. No new query can observe the gap.
+\* Session replacements here are the last statement of their batch. On
+\* error, restoring the shadow takes precedence over the statement snapshot.
 QueryEnd ==
     /\ phase = "settled" \/ (phase = "finish" /\ tx.mode = "explicit")
-    /\ LET restore == batch # NoBatch /\ (~ok \/ op = "consume")
-           afterError == IF ~ok /\ pending # "none" THEN pending ELSE overlay
-       IN /\ overlay' = IF restore THEN batch.overlay ELSE afterError
-          /\ queue' = IF restore THEN Append(queue,
-                       [view |-> batch.native, applied |-> FALSE, local |-> tx.mode = "explicit"])
-                      ELSE queue
-          /\ batch' = IF restore THEN NoBatch ELSE batch
-    /\ phase' = "next" /\ pending' = "none" /\ op' = "none" /\ ok' = TRUE
-    /\ UNCHANGED <<tx, desired, native, undo>>
+    /\ LET close == outcome # "ok" \/ op = "consume" \/ op \in SessionViews
+           restore == shadow # NoShadow /\ (outcome # "ok" \/ op = "consume")
+           previous == IF outcome # "ok" /\ pending # "none" THEN pending ELSE overlay
+       IN /\ overlay' = IF restore THEN shadow.overlay ELSE previous
+          /\ cleanup' = IF restore THEN shadow.native ELSE cleanup
+          /\ shadow' = IF close THEN NoShadow ELSE shadow
+          /\ tx' = IF tx = NoTx THEN NoTx ELSE
+                    [tx EXCEPT !.sameBatch = @ /\ ~close,
+                               !.replay = IF RetryLocal /\ restore THEN shadow.native ELSE @]
+    /\ phase' = IF outcome = "invalid" THEN "invalid" ELSE "next"
+    /\ pending' = "none" /\ op' = "none" /\ outcome' = "ok"
+    /\ top' = IF outcome # "ok" THEN "none" ELSE top
+    /\ UNCHANGED <<native, undo, base>>
 
 Next ==
     \/ QueryBegin
     \/ \E action \in Writes \cup {"consume"} : Bind(action)
-    \/ \E success \in BOOLEAN : Execute(success)
+    \/ \E result \in {"ok", "error", "invalid"} : Execute(result)
     \/ Commit \/ Rollback \/ QueryEnd
 
-\* Assume the connection continues issuing queries, callbacks progress and
-\* recurring opportunities to commit eventually succeed. Idle sessions and
-\* perpetual rollbacks cannot guarantee that cleanup will be retired.
+\* Assume continued queries, callback progress and eventual success of
+\* recurring commit opportunities. Idle sessions need not run cleanup.
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next) /\ SF_vars(Commit)
 
-SessionRestored ==
-    phase \in {"next", "bind"} =>
-        overlay = (IF batch = NoBatch THEN desired ELSE "batch")
-
+SessionRestored == phase \in {"next", "bind"} => overlay = Visible
 CatalogMatchesOverlay == phase = "bind" => native = overlay
-CleanupProgress == (queue # <<>>) ~> (queue = <<>>)
+CleanupProgress == (cleanup # "none") ~> (cleanup = "none" /\ tx.replay = "none")
 =============================================================================
