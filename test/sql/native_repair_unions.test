@@ -1,0 +1,154 @@
+# name: test/sql/native_repair_unions.test
+# description: Measure UNION branches bind inputs locally and preserve positional layouts.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE union_t AS SELECT * FROM (VALUES (1,1,10),(1,2,20),(2,1,40)) f(y,d,x);
+
+statement ok
+CREATE TABLE union_r AS SELECT d,y,x FROM union_t;
+
+statement ok
+CREATE TABLE union_missing AS SELECT y,d FROM union_t;
+
+# R11. An unprojected aggregate argument must exist on every input.
+statement error
+CREATE VIEW union_invalid AS
+SELECT y,SUM(x) AS MEASURE m FROM union_t
+UNION ALL
+SELECT y,SUM(x) AS MEASURE m FROM union_missing;
+----
+Referenced column "x" not found
+
+# R11. The first arm and decorated aggregates require the same checks.
+statement error
+CREATE VIEW union_invalid_filter AS
+SELECT y,SUM(d) FILTER (WHERE x > 0) AS MEASURE m FROM union_missing
+UNION
+SELECT y,SUM(d) FILTER (WHERE x > 0) AS MEASURE m FROM union_t;
+----
+Referenced column "x" not found
+
+statement error
+CREATE VIEW union_invalid_dimension AS
+SELECT x,COUNT(*) AS MEASURE n FROM union_t
+UNION ALL
+SELECT x,COUNT(*) AS MEASURE n FROM union_missing;
+----
+Referenced column "x" not found
+
+statement error
+CREATE VIEW union_invalid_formula AS
+SELECT y,SUM(x)+unknown_measure AS MEASURE m FROM union_t
+UNION ALL
+SELECT y,SUM(x)+unknown_measure AS MEASURE m FROM union_r;
+----
+undeclared measure unknown_measure
+
+# R11. Sibling names are not inputs. The decorating predicate is an input.
+statement ok
+CREATE VIEW union_decorated AS
+SELECT y,SUM(x) AS MEASURE m,AGGREGATE(m) FILTER (WHERE d=1) AS MEASURE first_d
+FROM union_t WHERE y=1
+UNION ALL
+SELECT y,SUM(x) AS MEASURE m,AGGREGATE(m) FILTER (WHERE d=1) AS MEASURE first_d
+FROM union_r WHERE y=2;
+
+query III rowsort
+SELECT y,AGGREGATE(m),AGGREGATE(first_d) FROM union_decorated GROUP BY y;
+----
+1	30	10
+2	40	40
+
+# R15. Stars expand per arm. The right-hand d,y pair occupies the y,d slots.
+statement ok
+CREATE VIEW union_ordered AS
+SELECT *,SUM(x) AS MEASURE m FROM union_t WHERE y=1
+UNION ALL
+SELECT *,SUM(x) AS MEASURE m FROM union_r WHERE y=2;
+
+query IIII rowsort
+SELECT * FROM union_ordered;
+----
+1	1	10	10
+1	2	20	20
+1	2	40	40
+
+# R15. Reordering x changes its visible position, but the measure reads the
+# local x on both arms even when the input row moves to a different group.
+statement ok
+CREATE TABLE union_x_first AS SELECT x,d,y FROM union_t;
+
+statement ok
+CREATE VIEW union_moved AS
+SELECT *,SUM(x) AS MEASURE m FROM union_t WHERE y=1
+UNION ALL
+SELECT *,SUM(x) AS MEASURE m FROM union_x_first WHERE y=2;
+
+query III rowsort
+SELECT y,SUM(x),AGGREGATE(m) FROM union_moved GROUP BY y;
+----
+1	30	30
+40	2	40
+
+# R15. Parentheses belong to the branch, and qualifiers resolve locally.
+statement ok
+CREATE VIEW union_scoped(yr,total,n) AS
+(SELECT a.y,SUM(a.x) AS MEASURE m,COUNT(*) AS MEASURE n FROM union_t a WHERE a.y=1)
+UNION ALL
+(SELECT b.y,SUM(b.x) AS MEASURE m,COUNT(*) AS MEASURE n FROM union_r b WHERE b.y=2);
+
+query III rowsort
+SELECT yr,AGGREGATE(total),AGGREGATE(n) FROM union_scoped GROUP BY yr;
+----
+1	30	2
+2	40	1
+
+# R15. No branch-local grouping, including implicit GROUP BY ALL.
+statement error
+CREATE VIEW union_grouped AS
+SELECT y,SUM(x) AS MEASURE m FROM union_t
+UNION ALL
+SELECT y,SUM(x) AS MEASURE m FROM union_r GROUP BY ALL;
+----
+Measure UNION branches must be projections
+
+statement error
+CREATE VIEW union_grouped_explicit AS
+SELECT y,SUM(x) AS MEASURE m FROM union_t GROUP BY y
+UNION ALL
+SELECT y,SUM(x) AS MEASURE m FROM union_r;
+----
+Measure UNION branches must be projections
+
+statement error
+CREATE VIEW union_grouped_implicit AS
+SELECT MAX(y),SUM(x) AS MEASURE m FROM union_t
+UNION ALL
+SELECT MAX(y),SUM(x) AS MEASURE m FROM union_r;
+----
+Aggregates cannot be present
+
+statement error
+CREATE VIEW union_width AS
+SELECT *,COUNT(*) AS MEASURE n FROM union_t
+UNION ALL
+SELECT *,COUNT(*) AS MEASURE n FROM union_missing;
+----
+identical dimensions and formulas
+
+# R15. No visible dimensions or aggregate arguments are required for COUNT(*).
+statement ok
+CREATE VIEW union_count AS
+SELECT COUNT(*) AS MEASURE n FROM union_t
+UNION ALL
+SELECT COUNT(*) AS MEASURE n FROM union_missing;
+
+query II
+SELECT COUNT(*),AGGREGATE(n) FROM union_count;
+----
+6	6

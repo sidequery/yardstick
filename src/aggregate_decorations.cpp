@@ -29,6 +29,21 @@
 #include <unordered_set>
 
 namespace duckdb {
+bool AddYardstickLambdaBindings(const LambdaExpression &lambda, std::unordered_set<string> &bindings) {
+    // Arrow syntax also means JSON access. Only keyword lambdas have
+    // unambiguous lexical bindings before DuckDB's binder runs.
+    if (lambda.GetLambdaSyntaxType() != LambdaSyntaxType::LAMBDA_KEYWORD) return false;
+    string error;
+    auto parameters = lambda.ExtractColumnRefExpressions(error);
+    if (!error.empty()) throw ParserException(error);
+    for (auto &parameter : parameters) {
+        auto &names = parameter.get().Cast<ColumnRefExpression>().ColumnNames();
+        if (names.size() != 1) throw ParserException("Invalid lambda parameter");
+        bindings.insert(StringUtil::Lower(names[0].GetIdentifierName()));
+    }
+    return true;
+}
+
 namespace {
 using Names = std::unordered_set<string>;
 
@@ -54,6 +69,23 @@ struct DecorationScope {
 // owned by the measure view; subquery and lambda bindings keep their own scope.
 class DecorationReferences {
 public:
+    explicit DecorationReferences(const NativeColumnVisitor &visit) : preserve_dimension_qualifiers(true), visit(visit) {}
+
+    // Sibling calls use the declaration's own dimension names, before a
+    // view header renames them. Bind the resulting row expressions alongside
+    // the aggregate arguments, before installing recomputation aliases.
+    explicit DecorationReferences(const SelectNode &projection)
+        : preserve_dimension_qualifiers(true), declaration(&projection) {
+        for (auto &item : projection.select_list) {
+            if (item->GetExpressionClass() == ExpressionClass::STAR ||
+                (item->GetExpressionClass() == ExpressionClass::FUNCTION &&
+                 item->Cast<FunctionExpression>().FunctionName() == "__yardstick_measure")) continue;
+            auto expression = item->Copy();
+            expression->ClearAlias();
+            dimension_expressions.emplace(StringUtil::Lower(item->GetName().GetIdentifierName()), std::move(expression));
+        }
+    }
+
     DecorationReferences(const vector<pair<string, string>> &dimensions, const vector<string> &qualifiers,
                          const ParserOptions &options, bool preserve_dimension_qualifiers)
         : preserve_dimension_qualifiers(preserve_dimension_qualifiers) {
@@ -71,6 +103,21 @@ public:
 
     void Expression(unique_ptr<ParsedExpression> &expression, DecorationScope scope = {}) {
         if (!expression) return;
+        // DML needs the same lexical bindings without substituting formulas.
+        // A field read demands only that field, not every column in the row.
+        if (visit) {
+            string field;
+            auto column = expression->GetExpressionClass() == ExpressionClass::COLUMN_REF
+                ? &expression->Cast<ColumnRefExpression>() : NativeRowReference(*expression, field);
+            if (column) {
+                auto &path = column->ColumnNames();
+                auto root = StringUtil::Lower(path.front().GetIdentifierName());
+                if (scope.lambda_parameters.count(root) || scope.shadowed_qualifiers.count(root) ||
+                    scope.shadowed_columns.count(root) || scope.aliases.count(root)) return;
+                if (path.size() > 1 || scope.unqualified_is_local) visit(*column, field);
+                return;
+            }
+        }
         if (expression->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
             auto &names = expression->Cast<ColumnRefExpression>().ColumnNames();
             auto first = StringUtil::Lower(names[0].GetIdentifierName());
@@ -93,13 +140,22 @@ public:
                 expression = entry == dimension_expressions.end()
                     ? make_uniq<ColumnRefExpression>(names.back(), Identifier("_inner"))
                     : entry->second->Copy();
+                if (declaration && (!scope.shadowed_columns.empty() || !scope.aliases.empty() ||
+                                    !scope.lambda_parameters.empty())) {
+                    // Substitution can introduce names shadowed in the
+                    // decoration, e.g. reg = lower(r) beneath an inner r.
+                    // Resolve joined columns before the inner SELECT can
+                    // capture an identically named relation or column.
+                    BindDeclarationDimension(expression, *declaration);
+                    requires_inner_alias = true;
+                }
                 expression->SetAlias(std::move(alias));
             }
             return;
         }
         if (expression->GetExpressionClass() == ExpressionClass::LAMBDA) {
             auto &lambda = expression->Cast<LambdaExpression>();
-            if (AddLambdaBindings(lambda, scope.lambda_parameters)) {
+            if (AddYardstickLambdaBindings(lambda, scope.lambda_parameters)) {
                 Expression(lambda.RightMutable(), scope);
                 return;
             }
@@ -114,27 +170,16 @@ public:
             [&](unique_ptr<ParsedExpression> &child) { Expression(child, scope); });
     }
 
+    bool requires_inner_alias = false;
+
 private:
     bool preserve_dimension_qualifiers;
+    NativeColumnVisitor visit;
+    const SelectNode *declaration = nullptr;
     Names local_qualifiers;
     std::unordered_map<string, unique_ptr<ParsedExpression>> dimension_expressions;
 
-    static bool AddLambdaBindings(LambdaExpression &lambda, Names &bindings) {
-        // Arrow syntax also means JSON access; only the lambda keyword has
-        // unambiguous lexical bindings before DuckDB's binder runs.
-        if (lambda.GetLambdaSyntaxType() != LambdaSyntaxType::LAMBDA_KEYWORD) return false;
-        string error;
-        auto parameters = lambda.ExtractColumnRefExpressions(error);
-        if (!error.empty()) throw ParserException(error);
-        for (auto &parameter : parameters) {
-            auto &names = parameter.get().Cast<ColumnRefExpression>().ColumnNames();
-            if (names.size() != 1) throw ParserException("Invalid AGGREGATE decoration lambda parameter");
-            bindings.insert(StringUtil::Lower(names[0].GetIdentifierName()));
-        }
-        return true;
-    }
-
-    static void QualifyDimension(unique_ptr<ParsedExpression> &expression, Names bindings,
+    void QualifyDimension(unique_ptr<ParsedExpression> &expression, Names bindings,
                                  bool preserve_dimension_qualifiers) {
         if (expression->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
             auto &names = expression->Cast<ColumnRefExpression>().ColumnNamesMutable();
@@ -152,7 +197,7 @@ private:
         }
         if (expression->GetExpressionClass() == ExpressionClass::LAMBDA) {
             auto &lambda = expression->Cast<LambdaExpression>();
-            if (AddLambdaBindings(lambda, bindings)) {
+            if (AddYardstickLambdaBindings(lambda, bindings)) {
                 QualifyDimension(lambda.RightMutable(), bindings, preserve_dimension_qualifiers);
                 return;
             }
@@ -340,7 +385,24 @@ private:
     }
 };
 
-bool IsAggregate(const FunctionExpression &function) {
+} // namespace
+
+void VisitNativeFreeColumns(unique_ptr<ParsedExpression> &expression, QueryNode &owner, const NativeColumnVisitor &visit) {
+    DecorationScope scope;
+    scope.cte_scopes.push_back(&owner);
+    DecorationReferences(visit).Expression(expression, std::move(scope));
+}
+
+bool BindDeclarationDecorations(FunctionExpression &call, const SelectNode &projection) {
+    DecorationReferences references(projection);
+    references.Expression(call.FilterMutable());
+    if (call.OrderBy()) {
+        for (auto &order : call.OrderByMutable()->orders) references.Expression(order.expression);
+    }
+    return references.requires_inner_alias;
+}
+
+bool IsYardstickAggregate(const FunctionExpression &function) {
     if (auto context = CurrentNativeYardstickClientContext()) {
         EntryLookupInfo lookup(CatalogType::AGGREGATE_FUNCTION_ENTRY, function.GetQualifiedName());
         auto entry = Catalog::GetEntry(*context, lookup, OnEntryNotFound::RETURN_NULL);
@@ -349,6 +411,31 @@ bool IsAggregate(const FunctionExpression &function) {
     return IsYardstickStandardAggregate(function.FunctionName().GetIdentifierName());
 }
 
+void ApplyYardstickAggregateDecorations(FunctionExpression &function, const FunctionExpression &call) {
+    function.DistinctMutable() |= call.Distinct();
+    if (call.Filter()) {
+        function.FilterMutable() = function.Filter()
+            ? make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+                  std::move(function.FilterMutable()), call.Filter()->Copy())
+            : call.Filter()->Copy();
+    }
+    if (call.OrderBy() && !call.OrderBy()->orders.empty()) {
+        auto ordering = make_uniq<OrderModifier>();
+        for (auto &order : call.OrderBy()->orders) {
+            ordering->orders.emplace_back(order.type, order.null_order, order.expression->Copy());
+        }
+        // The caller chooses primary ordering; declaration ordering
+        // remains deterministic for ties in those call-level keys.
+        if (function.OrderBy()) {
+            for (auto &order : function.OrderBy()->orders) {
+                ordering->orders.emplace_back(order.type, order.null_order, order.expression->Copy());
+            }
+        }
+        function.OrderByMutable() = std::move(ordering);
+    }
+}
+
+namespace {
 class AggregateDecorator {
 public:
     explicit AggregateDecorator(FunctionExpression &call) : call(call) {
@@ -359,28 +446,8 @@ public:
             expression->GetExpressionClass() == ExpressionClass::WINDOW) return;
         if (expression->GetExpressionClass() == ExpressionClass::FUNCTION) {
             auto &function = expression->Cast<FunctionExpression>();
-            if (IsAggregate(function)) {
-                function.DistinctMutable() |= call.Distinct();
-                if (call.Filter()) {
-                    function.FilterMutable() = function.Filter()
-                        ? make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
-                              std::move(function.FilterMutable()), call.Filter()->Copy())
-                        : call.Filter()->Copy();
-                }
-                if (call.OrderBy() && !call.OrderBy()->orders.empty()) {
-                    auto ordering = make_uniq<OrderModifier>();
-                    for (auto &order : call.OrderBy()->orders) {
-                        ordering->orders.emplace_back(order.type, order.null_order, order.expression->Copy());
-                    }
-                    // The caller chooses primary ordering; declaration ordering
-                    // remains deterministic for ties in those call-level keys.
-                    if (function.OrderBy()) {
-                        for (auto &order : function.OrderBy()->orders) {
-                            ordering->orders.emplace_back(order.type, order.null_order, order.expression->Copy());
-                        }
-                    }
-                    function.OrderByMutable() = std::move(ordering);
-                }
+            if (IsYardstickAggregate(function)) {
+                ApplyYardstickAggregateDecorations(function, call);
                 aggregate_count++;
                 if (call.ExportState()) {
                     if (function.ExportState()) {
@@ -426,7 +493,7 @@ string DecorateYardstickMeasureExpression(const string &measure_expression, cons
         for (auto &order : call.OrderByMutable()->orders) references.Expression(order.expression);
     }
     bool direct_aggregate = expression->GetExpressionClass() == ExpressionClass::FUNCTION &&
-        IsAggregate(expression->Cast<FunctionExpression>());
+        IsYardstickAggregate(expression->Cast<FunctionExpression>());
     AggregateDecorator decorator(call);
     decorator.Expression(expression);
     if (!decorator.aggregate_count) {

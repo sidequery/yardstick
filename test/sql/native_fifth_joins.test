@@ -1,0 +1,128 @@
+# name: test/sql/native_fifth_joins.test
+# description: Joined filters, nested aliases and lateral grouping retain their source bindings.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table f as select * from (values (1,10),(1,20),(2,40),(3,80),(NULL,160)) t(y,x);
+
+statement ok
+create view v as select y,sum(x) as measure m,count(*) as measure n from f;
+
+statement ok
+create table k as select * from (values (1,'a'),(1,'a'),(2,'b'),(4,'c')) d(y,z);
+
+# V25. A fact-only FILTER evaluates the shifted key, including missing matches.
+query IIII
+select aggregate(v.m) at(visible set v.y=3),
+       aggregate(v.m) filter(where v.y=3) at(visible set v.y=3),
+       aggregate(v.m) filter(where v.y is not distinct from v.y) at(visible set v.y=3),
+       aggregate(v.m) filter(where v.y=2) at(visible set v.y=3)
+from v join k using(y);
+----
+80	80	80	NULL
+
+query II
+select aggregate(v.m) filter(where v.y=3) at(visible set v.y=3),
+       aggregate(v.m) filter(where y=3) at(visible set v.y=3)
+from v natural join k;
+----
+80	80
+
+query II
+select aggregate(a.m) filter(where a.y=3) at(visible set a.y=3),
+       aggregate(a.m) filter(where _inner.y=3) at(visible set a.y=3)
+from v a join k _inner on a.y=_inner.y;
+----
+80	NULL
+
+# V26. The WHERE equality has the same effect as an ON equality for a foreign filter.
+query II
+select aggregate(v.m) filter(where k.z='a') at(visible set v.y=2),
+       aggregate(v.m) filter(where k.z='a') at(visible all v.y)
+from v,k where v.y=k.y;
+----
+NULL	30
+
+query II
+select aggregate(v.m) filter(where k.z='a') at(visible set v.y=1),
+       aggregate(v.m) filter(where k.z='a') at(visible all v.y)
+from v cross join k where k.y=v.y and v.y=2;
+----
+30	30
+
+query I
+select aggregate(v.m) filter(where z='a') at(visible set v.y=2)
+from v,(select y as ky,z from k) k where y=ky;
+----
+NULL
+
+query II
+select aggregate(v.m) filter(where _inner.z='a') at(visible set v.y=2),
+       aggregate(v.m) filter(where _inner.z='a') at(visible all v.y)
+from v,k _inner where v.y=_inner.y;
+----
+NULL	30
+
+# V27. A whole-join alias below another join still exposes the original measure source.
+query III
+select aggregate(j.m),aggregate(j.m) at(all),j.m from (v join k using(y)) j join k t on j.y=t.y;
+----
+70	310	310
+
+query III
+select aggregate(j.m),aggregate(j.m) at(all),j.m
+from (v join k on v.y=k.y) j join k on j.y=k.y;
+----
+70	310	310
+
+query III
+select aggregate(j.m),aggregate(j.m) at(all),j.m
+from ((v join k using(y)) a join k t on a.y=t.y) j;
+----
+70	310	310
+
+query III
+select aggregate(j.mm),aggregate(j.mm) at(all),j.mm
+from (select 1 a) t cross join (v join k using(y)) j(yy,mm,nn,zz);
+----
+70	310	310
+
+query IIII rowsort
+select t.y,aggregate(j.m),aggregate(j.m) at(all),j.m
+from (v join k using(y)) j join k t on j.y=t.y group by t.y;
+----
+1	30	310	30
+2	40	310	40
+
+# V28. A computed lateral predicate partitions VISIBLE without proving an equality for bare m.
+query III rowsort
+select d.yy,v.m,aggregate(v.m)
+from v join lateral (select s.y yy from k s where s.y+1=v.y) d on true group by d.yy;
+----
+1	310	40
+2	310	80
+
+query III rowsort
+select d.yy,v.m,aggregate(v.m)
+from v join lateral (select s.ky yy from (select y ky from k) s where s.ky+1=y) d on true group by d.yy;
+----
+1	310	40
+2	310	80
+
+query III rowsort
+select d.yy,v.m,aggregate(v.m)
+from v join lateral (select s.y from k s where s.y=v.y+0) d(yy) on true group by d.yy;
+----
+1	310	30
+2	310	40
+
+query TII rowsort
+select d.z,v.m,aggregate(v.m)
+from v join lateral (select s.z from k s where s.y+1=v.y and s.z is not null) d on true group by d.z;
+----
+a	310	120
+b	310	120

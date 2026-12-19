@@ -1,0 +1,173 @@
+# name: test/sql/native_fifth_current.test
+# description: CURRENT uses bound comparison types and respects local operand scopes.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table choice_input as select * from
+    (values (1,'N',10),(1,'S',20),(2,'N',40),(2,'S',80)) t(y,r,x);
+
+statement ok
+create view choice_v as select y,r,sum(x) as measure m from choice_input;
+
+statement ok
+create view choice_int as select y,sum(x) as measure m from
+    (values (16777215,10),(16777216,20),(16777217,40)) t(y,x);
+
+# V43. A FLOAT elsewhere in IN changes the comparison of the integer operand.
+statement ok
+create macro __yardstick_current_domain(a,b,c) as null;
+
+query IIII
+select aggregate(m) at(set y in (16777216,2e10::float)),
+       aggregate(m) at(set y in (16777216,2e10::float) set y=current y-1),
+       aggregate(m) at(where y in (16777216,9999999999::float) set y=current y-1),
+       aggregate(m) at(set y in (16777216,2e10::double) set y=current y-1)
+from choice_int;
+----
+60	NULL	NULL	10
+
+statement ok
+drop macro __yardstick_current_domain;
+
+query IIII
+select distinct aggregate(m) over() at(set y in (16777216,2e10::float)),
+       aggregate(m) over() at(set y in (16777216,2e10::float) set y=current y-1),
+       aggregate(m) over() at(where y in (16777216,9999999999::float) set y=current y-1),
+       aggregate(m) over() at(set y in (16777216,2e10::double) set y=current y-1)
+from choice_int;
+----
+60	NULL	NULL	10
+
+# V44. An ambiguous comparison cannot prove an OR singleton, but still
+# constrains an exact key supplied by another conjunct.
+query III
+select aggregate(m) at(where y=16777216::float or y=16777217 set y=current y-1),
+       aggregate(m) at(where y=16777216::float and y=16777217 set y=current y-1),
+       aggregate(m) at(where y=16777218 and y=16777216::float set y=current y-1)
+from choice_int;
+----
+NULL	20	NULL
+
+query III
+select distinct aggregate(m) over() at(where y=16777216::float or y=16777217 set y=current y-1),
+       aggregate(m) over() at(where y=16777216::float and y=16777217 set y=current y-1),
+       aggregate(m) over() at(where y=16777218 and y=16777216::float set y=current y-1)
+from choice_int;
+----
+NULL	20	NULL
+
+statement ok
+create view choice_text as select s,sum(x) as measure m from
+    (values ('01',1),('1',2),('2',4),('02',8)) t(s,x);
+
+query III
+select aggregate(m) at(where s=1 or s='2' set s=current s),
+       aggregate(m) at(set s=1 visible set s=current s),
+       aggregate(m) at(set s=2 visible set s=current s)
+from choice_text where s='01';
+----
+NULL	1	NULL
+
+query III
+select distinct aggregate(m) over() at(where s=1 or s='2' set s=current s),
+       aggregate(m) over() at(set s=1 visible set s=current s),
+       aggregate(m) over() at(set s=2 visible set s=current s)
+from choice_text where s='01';
+----
+NULL	1	NULL
+
+# V45. The adjacent representable DECIMAL differs by 0.01.
+statement ok
+create view choice_decimal as select y::decimal(15,2) as y,sum(x) as measure m from
+    (values (16777215,10),(16777216,20),(16777217,40)) t(y,x);
+
+query IIII
+select aggregate(m) at(set y=16777216::float),
+       aggregate(m) at(set y=16777216::float set y=current y-1),
+       aggregate(m) at(where y=16777216::float set y=current y-1),
+       aggregate(m) at(set y=16777216::double set y=current y-1)
+from choice_decimal;
+----
+60	NULL	NULL	10
+
+query IIII
+select distinct aggregate(m) over() at(set y=16777216::float),
+       aggregate(m) over() at(set y=16777216::float set y=current y-1),
+       aggregate(m) over() at(where y=16777216::float set y=current y-1),
+       aggregate(m) over() at(set y=16777216::double set y=current y-1)
+from choice_decimal;
+----
+60	NULL	NULL	10
+
+# V46. Each group binds its own volatile choice even if no key is projected.
+statement ok
+create sequence grouped_choice;
+
+query I rowsort
+select aggregate(m) at(set y=nextval('grouped_choice')+y-y) from choice_v group by y;
+----
+120
+30
+
+query I
+select currval('grouped_choice');
+----
+2
+
+# V47. A repeatable scalar SELECT has the same effect as its literal.
+query III
+select aggregate(m) at(where y=2 and y<(select 2) set y=current y-1),
+       aggregate(m) at(where y=2 and y<>(select 2) set y=current y-1),
+       aggregate(m) at(where y=2 and y<(select 2+1) set y=current y-1)
+from choice_v;
+----
+NULL	NULL	30
+
+query III
+select distinct aggregate(m) over() at(where y=2 and y<(select 2) set y=current y-1),
+       aggregate(m) over() at(where y=2 and y<>(select 2) set y=current y-1),
+       aggregate(m) over() at(where y=2 and y<(select 2+1) set y=current y-1)
+from choice_v;
+----
+NULL	NULL	30
+
+# V48. The parameter belongs to the lambda. CURRENT supplies a frozen input.
+statement error
+select aggregate(m) at(set y=list_transform([1],lambda z:z+y)[1]) from choice_v;
+----
+does not group by y
+
+query II
+select aggregate(m) at(set y=2 set y=list_transform([current y],lambda z:z-1)[1]),
+       aggregate(m) at(set y=list_transform([1],lambda y:y+1)[1])
+from choice_v;
+----
+30	120
+
+query II
+select distinct aggregate(m) over() at(set y=2 set y=list_transform([current y],lambda z:z-1)[1]),
+       aggregate(m) over() at(set y=list_transform([1],lambda y:y+1)[1])
+from choice_v;
+----
+30	120
+
+# V49. WHERE replacement ignores local names, including a shadowed y.
+query III
+select aggregate(m) at(where y=list_transform([1],lambda z:z+1)[1] set y=1),
+       aggregate(m) at(where y=list_transform([1],lambda z:z+1)[1] set y=current y-1),
+       aggregate(m) at(where y=list_transform([1],lambda y:y+1)[1] set y=current y-1)
+from choice_v;
+----
+30	30	30
+
+query III
+select distinct aggregate(m) over() at(where y=list_transform([1],lambda z:z+1)[1] set y=1),
+       aggregate(m) over() at(where y=list_transform([1],lambda z:z+1)[1] set y=current y-1),
+       aggregate(m) over() at(where y=list_transform([1],lambda y:y+1)[1] set y=current y-1)
+from choice_v;
+----
+30	30	30

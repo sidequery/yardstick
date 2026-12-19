@@ -1,0 +1,221 @@
+# name: test/sql/native_third_declarations.test
+# description: Resolve row inputs and computed dimensions before lowering declarations and UNION arms.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table decl_facts as select * from (values (1,'N',10),(1,'S',20),(2,'N',40),(2,'S',80)) f(y,r,x);
+
+statement ok
+create view decl_base as select y,sum(x) as measure m from decl_facts;
+
+# T54. Siblings cannot supply the row input to an ordinary aggregate.
+statement error
+create view decl_bad_count as select y,sum(x) as measure m,count(m)+m as measure b from decl_facts;
+----
+A bare measure cannot be used as an aggregate or window input
+
+statement error
+create view decl_bad_sum as select y,sum(x) as measure m,sum(m)+m as measure b from decl_facts;
+----
+A bare measure cannot be used as an aggregate or window input
+
+statement error
+create view decl_bad_filter as
+select y,sum(x) as measure m,count(*) filter(where m>0) as measure b from decl_facts;
+----
+A bare measure cannot be used as an aggregate or window input
+
+statement ok
+create view decl_real as
+select y,sum(m) as measure m,count(m)+m as measure b from decl_facts t(y,r,m);
+
+query II rowsort
+select y,aggregate(b) from decl_real group by y;
+----
+1	32
+2	122
+
+# T55. Sibling FILTER and ordering use projected dimensions on each arm.
+statement ok
+create view decl_union as
+select y,lower(r) as r,-x as x,sum(x) as measure m,aggregate(m) filter(where r='n') as measure b,
+       first(x) as measure f,aggregate(f order by x) as measure largest from decl_facts where y=1
+union all
+select y,lower(r) as r,-x as x,sum(x) as measure m,aggregate(m) filter(where r='n') as measure b,
+       first(x) as measure f,aggregate(f order by x) as measure largest from decl_facts where y=2;
+
+query IIII rowsort
+select y,aggregate(m),aggregate(b),aggregate(largest) from decl_union group by y;
+----
+1	30	10	20
+2	120	40	80
+
+statement ok
+create view decl_computed as
+select y,lower(r) as r,sum(x) as measure m,aggregate(m) filter(where r='n') as measure b from decl_facts where y=1
+union all
+select y,r,sum(x) as measure m,aggregate(m) filter(where r='n') as measure b from decl_facts where y=2;
+
+query II rowsort
+select y,aggregate(b) from decl_computed group by y;
+----
+1	10
+2	NULL
+
+# T56. Validate the raw arm input before introducing payload aliases.
+statement error
+create view decl_bad_union as
+select y,sum(m) as measure b from decl_base union all select y,sum(m) as measure b from decl_base;
+----
+A bare measure cannot be used as an aggregate or window input
+
+statement error
+create view decl_bad_second as
+select y,sum(t.m) as measure b from decl_facts t(y,r,m) union all select y,sum(t.m) as measure b from decl_base t;
+----
+A bare measure cannot be used as an aggregate or window input
+
+statement error
+create view decl_bad_union_filter as
+select y,count(*) as measure n,aggregate(n) filter(where m>0) as measure b from decl_base
+union all
+select y,count(*) as measure n,aggregate(n) filter(where m>0) as measure b from decl_base;
+----
+A bare measure cannot be used as an aggregate or window input
+
+# T57. Dynamic aggregate inputs refer to the original branch schema.
+statement error
+create view decl_bad_dynamic as select sum(columns('^m$')) as measure b from decl_base;
+----
+A bare measure cannot be used as an aggregate or window input
+
+statement error
+create view decl_bad_dynamic_union as
+select sum(columns('^m$')) as measure b from decl_base
+union all
+select sum(columns('^m$')) as measure b from decl_base;
+----
+A bare measure cannot be used as an aggregate or window input
+
+statement ok
+create table decl_one as select x from decl_facts;
+
+statement ok
+create view decl_direct as select sum(columns(*)) as measure m from decl_one;
+
+query I
+select aggregate(m) from decl_direct;
+----
+150
+
+statement ok
+create view decl_columns as
+select sum(columns(*)) as measure m from decl_one union all select sum(columns(*)) as measure m from decl_one;
+
+query I
+select aggregate(m) from decl_columns;
+----
+300
+
+statement ok
+create view decl_regex as
+select y,sum(columns('^x$')) as measure m from decl_facts where y=1
+union all
+select y,sum(columns('^x$')) as measure m from decl_facts where y=2;
+
+query II rowsort
+select y,aggregate(m) from decl_regex group by y;
+----
+1	30
+2	120
+
+statement error
+create view decl_multi as
+select sum(columns('^(x|y)$')) as measure m from decl_facts
+union all
+select sum(columns('^(x|y)$')) as measure m from decl_facts;
+----
+must expand to exactly one expression
+
+# T58. A headerless REPLACE must retain the exposed dimension expression.
+statement ok
+create view decl_replace as
+select * replace(lower(r) as r),sum(x) as measure m,aggregate(m) filter(where r='n') as measure b from decl_facts;
+
+query II
+select aggregate(b),aggregate(m) filter(where r='n') from decl_replace;
+----
+50	50
+
+query TI rowsort
+select r,aggregate(m) from decl_replace group by r;
+----
+n	50
+s	100
+
+# T59. Both window arguments and keys require genuine row inputs.
+statement error
+create view decl_window as select y,sum(m) over() as measure b from decl_base;
+----
+A bare measure cannot be used as an aggregate or window input
+
+statement error
+create view decl_partition as select y,sum(y) over(partition by m) as measure b from decl_base;
+----
+A bare measure cannot be used as an aggregate or window input
+
+statement error
+create view decl_order as select y,sum(x) as measure m,sum(x) over(order by m) as measure b from decl_facts;
+----
+A bare measure cannot be used as an aggregate or window input
+
+statement error
+create view decl_sibling as select y,sum(x) as measure m,sum(m) over() as measure b from decl_facts;
+----
+A bare measure cannot be used as an aggregate or window input
+
+statement error
+create view decl_named as
+select y,sum(x) as measure m,sum(x) over w as measure b from decl_facts window w as (partition by m);
+----
+A bare measure cannot be used as an aggregate or window input
+
+statement ok
+create view decl_window_real as
+select y,sum(m) as measure m,sum(m) over() as measure b from decl_facts t(y,r,m);
+
+query II
+select aggregate(m),aggregate(b) at(all) from decl_window_real;
+----
+150	150
+
+# T60. Follow the SELECT alias chain, but only when FROM has no such column.
+statement ok
+create view decl_alias as
+select r as code,lower(code) as reg,upper(reg) as label,sum(x) as measure m,
+       aggregate(m) filter(where reg='n') as measure b from decl_facts;
+
+query III
+select aggregate(b),aggregate(m) filter(where reg='n'),aggregate(m) filter(where label='S') from decl_alias;
+----
+50	50	100
+
+query TI rowsort
+select reg,aggregate(m) from decl_alias group by reg;
+----
+n	50
+s	100
+
+statement ok
+create view decl_shadow as
+select 'S' as code,lower(code) as reg,sum(x) as measure m,
+       aggregate(m) filter(where reg='n') as measure b from decl_facts t(y,code,x);
+
+query II
+select aggregate(b),aggregate(m) filter(where reg='n') from decl_shadow;
+----
+50	50

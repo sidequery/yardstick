@@ -1,0 +1,200 @@
+# name: test/sql/native_second_catalog.test
+# description: Preserve catalog identity across saved queries, store repair and rename.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE facts AS SELECT * FROM (VALUES (1,10),(1,20),(2,40)) t(y,amount);
+
+# S01. The two lowered views have identical SQL except for their private keys.
+statement ok
+CREATE VIEW v1 AS SELECT y,r FROM (SELECT y,sum(amount) AS MEASURE r FROM facts) t;
+
+statement ok
+CREATE VIEW v2 AS SELECT y,r FROM (SELECT y,sum(amount*10) AS MEASURE r FROM facts) t;
+
+query II
+SELECT aggregate(a.r),aggregate(b.r) FROM v1 a JOIN v2 b USING(y);
+----
+70	700
+
+query II
+SELECT aggregate(a.r),aggregate(b.r) FROM v2 b JOIN v1 a USING(y);
+----
+70	700
+
+# S02. An invalid dependency must not block reading or repairing other rows.
+statement ok
+SET yardstick_definition_table='temp.main.defs';
+
+statement ok
+CREATE TABLE stale AS SELECT 1 y,7 amount;
+
+statement ok
+CREATE VIEW metrics AS SELECT y,sum(amount) AS MEASURE revenue FROM stale;
+
+statement ok
+CREATE VIEW doubled AS SELECT y,revenue*2 AS MEASURE r FROM metrics;
+
+statement ok
+CREATE VIEW unrelated AS SELECT y,sum(amount) AS MEASURE total FROM facts;
+
+statement ok
+DROP TABLE stale;
+
+query I
+SELECT aggregate(total) FROM unrelated;
+----
+70
+
+statement ok
+CREATE OR REPLACE VIEW metrics AS SELECT y,sum(amount) AS MEASURE revenue FROM facts;
+
+query I
+SELECT aggregate(r) FROM doubled;
+----
+140
+
+statement ok
+ALTER TABLE facts RENAME TO hidden_facts;
+
+statement ok
+DROP VIEW doubled;
+
+statement ok
+DROP VIEW metrics;
+
+statement ok
+CREATE TABLE stale AS SELECT 5 y,9 amount;
+
+statement ok
+ALTER TABLE hidden_facts RENAME TO facts;
+
+statement ok
+RESET yardstick_definition_table;
+
+# S03. Re-open an ordinary view under its defining catalog and schema.
+statement ok
+CREATE TABLE sales AS SELECT * FROM (VALUES (1,3),(1,4)) t(y,revenue);
+
+statement ok
+CREATE VIEW regular AS SELECT * FROM sales;
+
+statement ok
+CREATE SCHEMA aux;
+
+statement ok
+CREATE VIEW aux.sales AS SELECT y,sum(amount) AS MEASURE revenue FROM main.facts;
+
+statement ok
+SET schema='aux';
+
+query II rowsort
+SELECT * FROM main.regular;
+----
+1	3
+1	4
+
+query I
+SELECT sum(revenue) FROM main.regular;
+----
+7
+
+statement ok
+SET schema='main';
+
+# S04. An ordinary qualified binding must not borrow a same-named measure.
+statement ok
+CREATE VIEW metrics AS SELECT y,sum(amount) AS MEASURE revenue FROM facts;
+
+statement ok
+CREATE TABLE aux.metrics AS SELECT 1 y,999 revenue;
+
+query II
+SELECT b.* FROM metrics a JOIN aux.metrics b USING(y);
+----
+1	999
+1	999
+
+query I
+SELECT b.revenue+1 FROM metrics a JOIN aux.metrics b USING(y);
+----
+1000
+1000
+
+query I
+SELECT sum(b.revenue) FROM metrics a JOIN aux.metrics b USING(y);
+----
+1998
+
+query I
+SELECT b.revenue FROM metrics a CROSS JOIN (SELECT * FROM aux.metrics) b;
+----
+999
+999
+999
+
+# S06. ALTER copies the view body but changes its exposed relation name.
+statement ok
+ALTER VIEW metrics RENAME TO renamed;
+
+query II rowsort
+FROM renamed;
+----
+1	30
+2	40
+
+query II rowsort
+TABLE renamed;
+----
+1	30
+2	40
+
+statement ok
+PREPARE read_renamed AS TABLE renamed;
+
+query II rowsort
+EXECUTE read_renamed;
+----
+1	30
+2	40
+
+query II
+FROM renamed WHERE y=1;
+----
+1	30
+
+query II rowsort
+SELECT DISTINCT ON(y) * FROM renamed;
+----
+1	30
+2	40
+
+statement ok
+CREATE TEMP VIEW renamed AS SELECT 99 y,-1 revenue;
+
+query II rowsort
+SELECT * FROM main.renamed;
+----
+1	30
+2	40
+
+query I rowsort
+SELECT y FROM main.renamed;
+----
+1
+1
+2
+
+query I
+SELECT count(*) FROM main.renamed;
+----
+3
+
+query II
+SELECT * FROM renamed;
+----
+99	-1

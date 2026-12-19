@@ -1,0 +1,242 @@
+# name: test/sql/native_fourth_columns.test
+# description: Column expansion and relation fields preserve grouping, context and output names.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table column_facts(y int, d int, x int);
+
+statement ok
+insert into column_facts values (1,1,10),(1,2,20),(2,1,40);
+
+statement ok
+create view column_v as select y,d,sum(x) as measure m,count(*) as measure n from column_facts;
+
+# F35. Earlier aliases bind in REPLACE, leaving an empty grouping set.
+query II
+select m as k,* exclude(m,n,d) replace(k as y) from column_v group by all;
+----
+70	70
+
+query II
+select m as k,columns(* exclude(m,n,d) replace(k as y)) from column_v group by all;
+----
+70	70
+
+query III
+select 1 as k,* exclude(m,n,d) replace(k as y),m from column_v group by all;
+----
+1	1	70
+
+query III
+select 1 as k,k as y,m from column_v group by all;
+----
+1	1	70
+
+query III
+select 1 as k,* exclude(m,n,d) replace(k+1 as y),m from column_v group by all;
+----
+1	2	70
+
+# F36. Negated star filters include both operator and NOT wrapper forms.
+query II
+select * not similar to 'd|y' from column_v;
+----
+70	3
+
+query III rowsort
+select t.* not like 'd' from column_v t;
+----
+1	30	2
+2	40	1
+
+query III rowsort
+select * not ilike 'D' from column_v;
+----
+1	30	2
+2	40	1
+
+query II
+select * not glob '[yd]' from column_v;
+----
+70	3
+
+# F37. Static fields in replacements and scalar COLUMNS select one slot.
+query II rowsort
+select * exclude(m,n) replace(t['m'] as d) from column_v t;
+----
+1	30
+2	40
+
+query II rowsort
+select * exclude(m,n) replace((t).m as d) from column_v t;
+----
+1	30
+2	40
+
+query II rowsort
+select * exclude(m,n) replace(struct_extract(t,'m') as d) from column_v t;
+----
+1	30
+2	40
+
+query I rowsort
+select columns('^y$')+t['m'] from column_v t;
+----
+31
+42
+
+query II rowsort
+select y,m from column_v t where columns('^y$')+t['m']>15;
+----
+1	30
+2	40
+
+# F38. Ordinary aggregates and grouping cannot consume measure placeholders.
+statement error
+select count(t['m']) from column_v t;
+----
+A bare measure cannot be used
+
+statement error
+select sum(struct_extract(t,'m')) from column_v t;
+----
+A bare measure cannot be used
+
+statement error
+select list(t) from column_v t;
+----
+A bare measure cannot be used
+
+statement error
+select lag((t).m) over(order by y,d) from column_v t;
+----
+A bare measure cannot be used
+
+statement error
+select row_number() over(order by t['m']) from column_v t;
+----
+A bare measure cannot be used
+
+statement error
+select count(*) from column_v t group by t['m'];
+----
+A measure cannot be used as a GROUP BY key
+
+statement error
+select count(*) from column_v t group by t;
+----
+A measure cannot be used as a GROUP BY key
+
+statement error
+select (select sum((t).m)) from column_v t;
+----
+A bare measure cannot be used
+
+statement error
+select * from column_v t join (select 30 z) b on t['m']=b.z;
+----
+A measure cannot be used in JOIN ON
+
+query I
+select sum(t['y']) from column_v t;
+----
+4
+
+# F39. A field in GROUP BY must match the field in SELECT.
+query I rowsort
+select t['d'] from column_v t group by t['d'];
+----
+1
+2
+
+query I rowsort
+select (t).d from column_v t group by (t).d;
+----
+1
+2
+
+query II rowsort
+select t['y'] as a,m from column_v t group by t['y'];
+----
+1	30
+2	40
+
+# F40. Enclosing queries see the original DuckDB field names.
+query III rowsort
+select "t['y']", "(t).d", "struct_extract(t, 'm')"
+from (select t['y'],(t).d,struct_extract(t,'m') from column_v t) q;
+----
+1	1	10
+1	2	20
+2	1	40
+
+# F41. Struct unpacking preserves names on computed and literal replacements.
+query T
+select struct_pack(*columns(* exclude(y,d) replace(m+1 as m))) from column_v;
+----
+{'m': 71, 'n': 3}
+
+query T
+select struct_pack(*columns(* exclude(y,d) replace(777 as m))) from column_v;
+----
+{'m': 777, 'n': 3}
+
+# F42. Decorations and AT apply to a single statically selected measure.
+query I
+select aggregate(t['m']) over() from column_v t;
+----
+70
+70
+70
+
+query II rowsort
+select y,aggregate(t['m']) filter(where d=1) from column_v t;
+----
+1	10
+2	40
+
+query II rowsort
+select y,(t).m at(all) from column_v t;
+----
+1	70
+2	70
+
+query II rowsort
+select y,( /* field */ t ).m at(all) as k from column_v t where k>30;
+----
+1	70
+2	70
+
+# F43. A scalar COLUMNS expression has its own names after RENAME or REPLACE.
+query II
+select m,n from (select columns(* exclude(y,d) rename(m as a,n as b))+1 from column_v) q;
+----
+71	4
+
+query II
+select "((m + 1) + 10)",n from (select columns(* exclude(y,d) replace(m+1 as m))+10 from column_v) q;
+----
+81	13
+
+# F61. Expand correlated fields as a unit, respecting inner shadowing.
+query IIII rowsort
+select y,(select struct_extract(t,'m')),(select t['m']),(select (t).m) from column_v t;
+----
+1	30	30	30
+2	40	40	40
+
+query II
+select y,m from column_v t where (select struct_extract(t,'m'))>30;
+----
+2	40
+
+query II rowsort
+select y,(select t['m'] from (select 123 as m) t) from column_v t;
+----
+1	123
+1	123
+2	123

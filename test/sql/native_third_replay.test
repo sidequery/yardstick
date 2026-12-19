@@ -1,0 +1,214 @@
+# name: test/sql/native_third_replay.test
+# description: Joined visibility probes retain caller scope and reject unsafe replay before binding inputs.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE replay_f AS SELECT * FROM (VALUES (1,10),(1,20),(2,40),(3,80),(NULL,160)) t(y,x);
+
+statement ok
+CREATE VIEW replay_v AS SELECT y,sum(x) AS MEASURE m,count(*) AS MEASURE n FROM replay_f;
+
+statement ok
+CREATE TABLE replay_k AS SELECT * FROM (VALUES (1,'a'),(1,'a'),(2,'b'),(4,'c')) d(y,z);
+
+# T12. DuckDB folds table function arguments during binding. Even a schema
+# probe would advance the sequence if we waited for the bound join plan.
+statement ok
+CREATE SEQUENCE replay_s;
+
+statement error
+SELECT count(*),AGGREGATE(v.m) FROM replay_v v JOIN range(1,nextval('replay_s')+1) d(y) ON v.y=d.y;
+----
+volatile or unproven table function argument
+
+statement error
+SELECT count(*),AGGREGATE(v.m) FROM replay_v v JOIN range(1,nextval('replay_s')+1) d(y) ON v.y=d.y AND random()<1;
+----
+volatile or unproven table function argument
+
+statement ok
+CREATE MACRO replay_end() AS nextval('replay_s')+1;
+
+statement error
+WITH d AS (SELECT * FROM range(1,replay_end()) r(y))
+SELECT AGGREGATE(v.m) FROM replay_v v JOIN d ON v.y=d.y;
+----
+volatile or unproven table function argument
+
+statement error
+CREATE TABLE replay_result AS WITH d AS (SELECT * FROM range(1,replay_end()) r(y))
+SELECT AGGREGATE(v.m) FROM replay_v v JOIN d ON v.y=d.y;
+----
+volatile or unproven table function argument
+
+statement error
+CREATE VIEW IF NOT EXISTS replay_new AS
+SELECT AGGREGATE(v.m) FROM replay_v v JOIN range(1,replay_end()) d(y) ON v.y=d.y;
+----
+volatile or unproven table function argument
+
+statement ok
+CREATE VIEW IF NOT EXISTS replay_v AS
+SELECT AGGREGATE(v.m) FROM replay_v v JOIN range(1,replay_end()) d(y) ON v.y=d.y;
+
+query I
+SELECT nextval('replay_s');
+----
+1
+
+statement ok
+CREATE MACRO replay_range() AS TABLE SELECT * FROM range(1,replay_end()) r(y);
+
+# DuckDB validates the table macro at creation, which consumes one value.
+query I
+SELECT currval('replay_s');
+----
+2
+
+statement error
+SELECT AGGREGATE(v.m) FROM replay_v v JOIN replay_range() d ON v.y=d.y;
+----
+volatile or unproven table function argument
+
+query I
+SELECT nextval('replay_s');
+----
+3
+
+query II
+SELECT count(*),AGGREGATE(v.m) FROM replay_v v JOIN range(1,1+2) d(y) ON v.y=d.y;
+----
+3	70
+
+statement ok
+CREATE MACRO replay_plus_two(i) AS i+2;
+
+query II
+SELECT count(*),AGGREGATE(v.m) FROM replay_v v JOIN range(1,replay_plus_two(1)) d(y) ON v.y=d.y;
+----
+3	70
+
+statement ok
+CREATE VIEW replay_unsafe AS SELECT * FROM range(1,nextval('replay_s')+1) r(y);
+
+query I
+SELECT currval('replay_s');
+----
+4
+
+statement error
+SELECT AGGREGATE(v.m) FROM replay_v v JOIN replay_unsafe d ON v.y=d.y;
+----
+volatile or unproven table function argument
+
+query I
+WITH replay_unsafe(y) AS (SELECT 2)
+SELECT AGGREGATE(v.m) FROM replay_v v JOIN replay_unsafe d ON v.y=d.y;
+----
+40
+
+query I
+SELECT nextval('replay_s');
+----
+5
+
+statement ok
+CREATE MACRO replay_hidden() AS (SELECT count(*) FROM range(1,nextval('replay_s')+1) r(y));
+
+statement error
+SELECT AGGREGATE(v.m) FROM replay_v v CROSS JOIN replay_k WHERE replay_hidden()>0;
+----
+volatile or unproven table function argument
+
+query I
+SELECT nextval('replay_s');
+----
+7
+
+# T17. Even a repeatable sample cannot identify which of two identical
+# dimension tuples contributed a fact.
+statement ok
+CREATE VIEW replay_w AS SELECT 1 AS a,sum(x) AS MEASURE m,count(*) AS MEASURE n FROM replay_f;
+
+statement error
+SELECT count(*),AGGREGATE(w.m),AGGREGATE(w.n)
+FROM replay_w w TABLESAMPLE reservoir(1 ROWS) REPEATABLE(1) CROSS JOIN replay_k;
+----
+cannot replay a sampled
+
+statement error
+SELECT min(k.y),count(*),AGGREGATE(v.m),AGGREGATE(v.n)
+FROM replay_v v JOIN replay_k k TABLESAMPLE reservoir(1 ROWS) ON v.y=k.y;
+----
+cannot replay a sampled
+
+statement error
+SELECT AGGREGATE(v.m) FROM replay_v v JOIN (SELECT * FROM replay_k USING SAMPLE 1 ROWS) k ON v.y=k.y;
+----
+cannot replay a sampled
+
+statement error
+SELECT count(*),AGGREGATE(v.m) FROM replay_v v JOIN replay_k k ON v.y=k.y USING SAMPLE 1 ROWS;
+----
+cannot replay a sampled
+
+statement error
+SELECT count(*),AGGREGATE(w.m) AT (VISIBLE) FROM replay_w w TABLESAMPLE reservoir(1 ROWS);
+----
+cannot replay a sampled
+
+query II
+SELECT count(*),AGGREGATE(w.m) AT (ALL)
+FROM replay_w w TABLESAMPLE reservoir(1 ROWS) REPEATABLE(1) CROSS JOIN replay_k;
+----
+4	310
+
+# T18. The probe binds the same outer references as the emitted expression.
+query II rowsort
+SELECT outer_k.y,(SELECT AGGREGATE(v.m) FROM replay_v v CROSS JOIN (VALUES(1)) d(x)
+                  WHERE outer_k.y=v.y)
+FROM replay_k outer_k;
+----
+1	30
+1	30
+2	40
+4	NULL
+
+query II rowsort
+WITH keys AS (SELECT DISTINCT y AS key FROM replay_k)
+SELECT key,(SELECT AGGREGATE(v.m) FROM replay_v v CROSS JOIN (VALUES(1)) d(x) WHERE key=v.y)
+FROM keys;
+----
+1	30
+2	40
+4	NULL
+
+query II rowsort
+SELECT k.y,(SELECT (SELECT AGGREGATE(v.m) FROM replay_v v JOIN (VALUES(1)) d(x) ON k.y=v.y))
+FROM replay_k k;
+----
+1	30
+1	30
+2	40
+4	NULL
+
+# A volatile projection in the outer scope is not part of the replay.
+query II rowsort
+SELECT k.y,(SELECT AGGREGATE(v.m) FROM replay_v v CROSS JOIN (VALUES(1)) d(x) WHERE k.y=v.y)
+FROM (SELECT y,random() AS z FROM replay_k) k;
+----
+1	30
+1	30
+2	40
+4	NULL
+
+statement error
+SELECT outer_k.y,(SELECT AGGREGATE(v.m) FROM replay_v v CROSS JOIN (VALUES(1)) d(x)
+                  WHERE outer_k.y=v.y AND random()<1)
+FROM replay_k outer_k;
+----
+volatile or unproven join predicate

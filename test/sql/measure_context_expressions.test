@@ -1,0 +1,71 @@
+# name: test/sql/measure_context_expressions.test
+# description: SET membership, computed CURRENT dimensions and infix targets.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+CREATE TABLE context_events(y INTEGER, region VARCHAR, event_day DATE, amount INTEGER);
+
+statement ok
+INSERT INTO context_events VALUES
+    (2023, 'North', '2023-01-01', 10), (2023, 'South', '2023-02-01', 20),
+    (2024, 'North', '2024-03-01', 40), (2024, 'East', '2024-03-01', 80);
+
+statement ok
+CREATE VIEW context_events_v AS
+SELECT y, region, event_day, SUM(amount) AS MEASURE event_total FROM context_events;
+
+# The README form replaces just region and retains each year group.
+query III rowsort
+SELECT y, AGGREGATE(event_total) AT (SET region IN ('North', 'South')),
+       AGGREGATE(event_total) AT (SET region IN (coalesce(NULL, 'North'), 'North', NULL))
+FROM context_events_v;
+----
+2023	30	10
+2024	40	40
+
+query I
+SELECT AGGREGATE(event_total) AT (VISIBLE SET region IN ('North', 'South'))
+FROM context_events_v WHERE y = 2024 AND region = 'East';
+----
+40
+
+query III rowsort
+SELECT y + 1, AGGREGATE(event_total) AT (ALL y + 1),
+       AGGREGATE(event_total) AT (SET y + 1 = CURRENT(y + 1) - 1)
+FROM context_events_v GROUP BY y + 1;
+----
+2024	150	NULL
+2025	150	30
+
+query III rowsort
+SELECT month(event_day), AGGREGATE(event_total) AT (SET month(event_day) = CURRENT month(event_day) - 1),
+       AGGREGATE(event_total) AT (WHERE month(event_day) = CURRENT(month(event_day)) - 1)
+FROM context_events_v;
+----
+1	NULL	NULL
+2	10	10
+3	20	20
+
+query I
+SELECT AGGREGATE(event_total) AT (SET month(event_day) = CURRENT month(event_day) - 1)
+FROM context_events_v WHERE month(event_day) = 2;
+----
+10
+
+# References inside the computed CURRENT belong to the context. They do
+# not require grouping on the raw y column.
+query I
+SELECT AGGREGATE(event_total) AT (SET y = CURRENT(abs(y)) - 1)
+FROM context_events_v WHERE abs(y) = 2024;
+----
+30
+
+query III rowsort
+SELECT y, AGGREGATE(event_total) AT (SET y IN (CURRENT y - 1, CURRENT y)),
+       AGGREGATE(event_total) AT (SET y IN (2024) SET y = CURRENT y - 1)
+FROM context_events_v;
+----
+2023	30	30
+2024	150	30

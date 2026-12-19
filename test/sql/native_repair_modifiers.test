@@ -1,0 +1,31 @@
+# name: test/sql/native_repair_modifiers.test
+# description: Scalar SET subqueries keep only their outer dependencies.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE repair_scope_facts(y INTEGER, r VARCHAR, x INTEGER);
+
+statement ok
+INSERT INTO repair_scope_facts VALUES (1,'N',10),(1,'S',20),(2,'N',40);
+
+statement ok
+CREATE VIEW repair_scope AS
+SELECT y,r,SUM(x) AS MEASURE scope_total FROM repair_scope_facts;
+
+# R22. The first subquery shadows v. The second captures v from the caller.
+query II
+SELECT AGGREGATE(scope_total) AT (SET y = (SELECT max(v.y) FROM repair_scope_facts v)),
+       AGGREGATE(scope_total) AT (SET y = (SELECT max(f.y) FROM repair_scope_facts f WHERE f.r=v.r))
+FROM repair_scope v WHERE false;
+----
+40	NULL
+
+query I
+SELECT AGGREGATE(scope_total) AT (SET y = (SELECT max(f.y) FROM repair_scope_facts f WHERE f.r=v.r))
+FROM repair_scope v WHERE r='S';
+----
+30

@@ -1,0 +1,151 @@
+# name: test/sql/native_second_formulas.test
+# description: Declaration references respect input, dimension and nested expression scopes.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table sf as select * from (values (1,'N',10),(1,'S',20),(2,'N',40),(2,'S',80)) f(y,r,x);
+
+statement ok
+create view sf_v as select y,r,sum(x) as measure m,count(*) as measure n from sf;
+
+# S42. Ordinary aggregate arguments cannot consume inherited measure placeholders.
+statement error
+create view sf_bad as select y,sum(m) as measure total,count(m) as measure cnt from sf_v;
+----
+A bare measure cannot be used as an aggregate or window input
+
+statement error
+create view sf_bad_count as select y,count(t.m) as measure cnt,m*2 as measure mm from sf_v t;
+----
+A bare measure cannot be used as an aggregate or window input
+
+statement error
+create view sf_bad_alias as select y,sum(coalesce(amount,0)) as measure total from sf_v t(y,r,amount,n);
+----
+A bare measure cannot be used as an aggregate or window input
+
+statement error
+create view sf_bad_join as
+select y,sum(t.m) as measure total from sf_v t cross join (values (1)) d(k);
+----
+A bare measure cannot be used as an aggregate or window input
+
+# The left and right ordinary inputs have identical names. An existing m_1
+# also affects the name assigned to the right-hand m in the derived row source.
+statement ok
+create view sf_join as
+select y,sum(f.m) as measure amount,sum(d.m) as measure fee,
+       sum(f.m - d.m) filter(where d.m>1) as measure net
+from (select y,x as m,0 as m_1 from sf) f
+join (values (1,2),(2,5)) d(k,m) on f.y=d.k;
+
+query IIII rowsort
+select y,aggregate(amount),aggregate(fee),aggregate(net) from sf_join group by y;
+----
+1	30	4	26
+2	120	10	110
+
+statement ok
+create view sf_join_real as
+select y,sum(f.m) as measure total from sf_v v cross join (values (3)) f(m);
+
+query II rowsort
+select y,aggregate(total) from sf_join_real group by y;
+----
+1	6
+2	6
+
+# A genuine row column called m still binds even with a same-named sibling.
+statement ok
+create view sf_real as
+select y,sum(m) as measure m,count(m) as measure cnt from (select y,x as m from sf) t;
+
+query III rowsort
+select y,aggregate(m),aggregate(cnt) from sf_real group by y;
+----
+1	30	2
+2	120	2
+
+statement ok
+create view sf_cte as
+with sf_v as (select y,x as m from sf)
+select y,sum(m) as measure m from sf_v;
+
+query II rowsort
+select y,aggregate(m) from sf_cte group by y;
+----
+1	30
+2	120
+
+# S43. Fresh dimension aliases and aliases that shadow a row column share the
+# query-time FILTER binding. ORDER BY uses the exposed expression as well.
+statement ok
+create view sf_dims as
+select y, lower(r) as r, lower(r) as reg, -x as descending_x,
+       sum(x) as measure m, first(x) as measure first_x,
+       aggregate(m) filter(where r='n') as measure nr,
+       aggregate(m) filter(where reg='n') as measure fresh,
+       aggregate(first_x order by descending_x) as measure largest,
+       aggregate(m) filter(where exists(select 1 from (values ('s')) f(reg) where reg='s')) as measure all_rows,
+       aggregate(m) filter(where exists(select 1 from (values ('S')) f(r) where reg='n')) as measure captured
+from sf;
+
+query IIIIIII rowsort
+select y,aggregate(nr),aggregate(fresh),aggregate(m) filter(where r='n'),aggregate(largest),aggregate(all_rows),
+       aggregate(captured)
+from sf_dims group by y;
+----
+1	10	10	10	20	30	10
+2	40	40	40	80	120	40
+
+statement ok
+create view sf_mixed as
+select y, lower(r) as reg, sum(y) as measure my,
+       aggregate(my) filter(where exists(select 1 from (values('S')) f(r) where reg='n')) as measure nr,
+       m*2 as measure mm from sf_v;
+
+query III rowsort
+select y,aggregate(nr),aggregate(mm) from sf_mixed group by y;
+----
+1	1	60
+2	2	240
+
+# S44. A subquery can capture siblings, including COUNT(*) and a sibling
+# whose aggregate argument has the same name as an inner column.
+statement ok
+create view sf_nested as
+select y,sum(x) as measure m,count(*) as measure n,
+       (select m+1) as measure b,
+       (select m+n from (values (100)) s(x)) as measure both_captured,
+       (select m+1 from (values (100)) s(m)) + m as measure shadowed,
+       (select (select m+1)) as measure deep,
+       (select aggregate(m) filter(where r='N')) as measure explicit_m
+from sf;
+
+query IIIIII rowsort
+select y,aggregate(b),aggregate(both_captured),aggregate(shadowed),aggregate(deep),aggregate(explicit_m)
+from sf_nested group by y;
+----
+1	31	32	131	31	10
+2	121	122	221	121	40
+
+# S45. Lambda parameters are local to the body. A separate captured
+# sibling and the sibling outside the lambda remain visible.
+statement ok
+create view sf_lambda as
+select y,sum(x) as measure m,count(*) as measure n,
+       list_transform([1,2],lambda m:m+1)[1]+m as measure b,
+       list_transform([1,2],lambda m:m+n)[2]+m as measure c,
+       list_transform([1,2],lambda x:x+m)[1] as measure raw_shadow,
+       list_transform([1,2],lambda x:x+m at (all))[1] as measure shifted
+from sf;
+
+query IIIII rowsort
+select y,aggregate(b),aggregate(c),aggregate(raw_shadow),aggregate(shifted) from sf_lambda group by y;
+----
+1	32	34	31	151
+2	122	124	121	151

@@ -1,0 +1,130 @@
+# name: test/sql/native_measure_expressions.test
+# description: Measure leaves inherit the context of their expression and SQL clause.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE expr_sales(y INTEGER, area VARCHAR, amount INTEGER, expense INTEGER);
+
+statement ok
+INSERT INTO expr_sales VALUES (2023, 'N', 10, 3), (2023, 'N', 20, 5), (2024, 'S', 50, 12);
+
+statement ok
+CREATE VIEW expr_v AS
+SELECT y, area, SUM(amount) AS MEASURE revenue, SUM(expense) AS MEASURE "Total cost",
+       COUNT(*) AS MEASURE orders FROM expr_sales;
+
+# Bare references in arithmetic, scalar calls and conditionals.
+query IRIII rowsort
+SELECT y, revenue / 100, revenue - "Total cost", coalesce(revenue, 0),
+       CASE WHEN revenue > 30 THEN revenue ELSE orders END FROM expr_v;
+----
+2023	0.3	22	30	2
+2024	0.5	38	50	50
+
+query I rowsort
+SELECT y + revenue FROM expr_v;
+----
+2053
+2074
+
+# A plain reference ignores query filters while AGGREGATE applies them.
+query II
+SELECT revenue - "Total cost", AGGREGATE(revenue - "Total cost")
+FROM expr_v WHERE area = 'N';
+----
+60	22
+
+# Paper Listings 6 and 10, including the unwrapped numerator.
+query IRR rowsort
+SELECT y, revenue / revenue AT (ALL y),
+       revenue / revenue AT (SET y = CURRENT y - 1)
+FROM expr_v GROUP BY y;
+----
+2023	0.375	NULL
+2024	0.625	1.6666666666666667
+
+query IIIIR rowsort
+SELECT y, (v.revenue - v."Total cost") AT (ALL),
+       (AGGREGATE(revenue) - AGGREGATE("Total cost")) AT (ALL),
+       AGGREGATE(revenue - "Total cost") AT (SET y = 2023),
+       ROUND((revenue / orders) AT (SET y = CURRENT y - 1), 2)
+FROM expr_v v GROUP BY y;
+----
+2023	60	60	22	NULL
+2024	60	60	22	15.0
+
+# Nested contexts do not escape their operands.
+query III rowsort
+SELECT y, (revenue AT (SET y = 2023) - "Total cost") AT (ALL),
+       revenue - "Total cost" AT (ALL) FROM expr_v;
+----
+2023	10	10
+2024	10	30
+
+# Predicate evaluation precedes grouping and preserves duplicate visible rows.
+query I rowsort
+SELECT y FROM expr_v WHERE orders = 2;
+----
+2023
+2023
+
+query II
+SELECT y, AGGREGATE(revenue) FROM expr_v WHERE orders = 2;
+----
+2023	30
+
+query I
+SELECT y FROM expr_v GROUP BY y HAVING revenue > 30;
+----
+2024
+
+query I
+SELECT y FROM expr_v ORDER BY revenue DESC;
+----
+2024
+2023
+
+query ITIII rowsort
+SELECT * FROM expr_v;
+----
+2023	N	30	8	2
+2024	S	50	12	1
+
+query ITI rowsort
+SELECT q.* EXCLUDE ("Total cost", orders) FROM expr_v q;
+----
+2023	N	30
+2024	S	50
+
+query ITIII rowsort
+SELECT * REPLACE (revenue * 2 AS revenue) RENAME (orders AS count_orders)
+FROM expr_v ORDER BY count_orders;
+----
+2023	N	60	8	2
+2024	S	100	12	1
+
+query ITIIII rowsort
+SELECT * FROM expr_v CROSS JOIN (SELECT 7 AS revenue) ordinary;
+----
+2023	N	30	8	2	7
+2024	S	50	12	1	7
+
+statement ok
+CREATE VIEW expr_star AS SELECT *, SUM(amount) AS MEASURE revenue FROM expr_sales;
+
+query I rowsort
+SELECT amount FROM expr_star WHERE revenue > 10;
+----
+20
+50
+
+# Only the local view's columns are measures.
+query ITI
+SELECT v.revenue + ordinary.revenue, 'revenue AT (ALL)', (SELECT 5 AS revenue)
+FROM expr_v v CROSS JOIN (SELECT 7 AS revenue) ordinary;
+----
+87	revenue AT (ALL)	5

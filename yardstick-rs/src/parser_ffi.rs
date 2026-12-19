@@ -30,6 +30,7 @@ pub enum YardstickAtType {
     Set = 3,
     Where = 4,
     Visible = 5,
+    SetIn = 6,
 }
 
 /// Single AT modifier matching C definition
@@ -63,6 +64,8 @@ pub struct YardstickAggregateCall {
     pub call_sql: *const c_char,
     pub is_window: bool,
     pub has_decorations: bool,
+    pub export_state: bool,
+    pub argument_start: u32,
 }
 
 /// List of AGGREGATE() calls found in SQL
@@ -123,6 +126,7 @@ pub struct YardstickSelectItem {
     pub is_aggregate: bool,
     pub is_star: bool,
     pub is_measure_ref: bool,
+    pub parameter_scalar: bool,
     pub contains_subquery: bool,
     pub contains_window: bool,
     pub reference_column: *const c_char,
@@ -156,6 +160,7 @@ pub struct YardstickQueryScope {
     pub visible_ctes: *const *const c_char,
     pub visible_cte_count: usize,
     pub cte_definitions: *const YardstickCteDefinition,
+    pub relation_input: bool,
 }
 
 #[repr(C)]
@@ -169,11 +174,13 @@ pub struct QueryScope {
     pub end: usize,
     pub visible_ctes: Vec<String>,
     pub cte_definitions: Vec<YardstickCteDefinition>,
+    pub relation_input: bool,
 }
 
 thread_local! {
     static QUERY_CTES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static QUERY_BINDING_CTES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static QUERY_PARENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Binding-only definitions retain their declaration order and lexical scope.
@@ -197,21 +204,26 @@ impl Drop for BindingCteScopeGuard {
 
 /// Carry enclosing CTE visibility when a native query body is lowered alone.
 /// Restoring on Drop also isolates recursive parser callbacks and unwinding.
-pub struct QueryScopeGuard(Vec<String>);
+pub struct QueryScopeGuard(Vec<String>, Vec<String>);
 
 impl QueryScopeGuard {
     pub fn enter(ctes: &[String]) -> Self {
+        Self::with_parents(ctes, Vec::new())
+    }
+
+    pub fn with_parents(ctes: &[String], parents: Vec<String>) -> Self {
         Self(QUERY_CTES.with(|current| {
             let previous = current.borrow().clone();
             current.borrow_mut().extend_from_slice(ctes);
             previous
-        }))
+        }), QUERY_PARENTS.with(|current| current.replace(parents)))
     }
 }
 
 impl Drop for QueryScopeGuard {
     fn drop(&mut self) {
         QUERY_CTES.with(|current| current.replace(std::mem::take(&mut self.0)));
+        QUERY_PARENTS.with(|current| current.replace(std::mem::take(&mut self.1)));
     }
 }
 
@@ -223,6 +235,23 @@ pub struct YardstickMeasureReference {
     pub qualifier: *const c_char,
     pub start_pos: u32,
     pub end_pos: u32,
+    pub replacement: *const c_char,
+    pub in_where: bool,
+    pub star: bool,
+    pub expand_alias: bool,
+    pub outer_capture: bool,
+    pub lambda_start: u32,
+    pub lambda_end: u32,
+    pub volatile_start: u32,
+    pub volatile_end: u32,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct YardstickJoinEquality {
+    pub source: *const c_char,
+    pub outer_key: *const c_char,
+    pub inner_key: *const c_char,
 }
 
 /// Full SELECT clause information
@@ -238,11 +267,28 @@ pub struct YardstickSelectInfo {
     pub group_by_count: usize,
     pub has_group_by: bool,
     pub group_by_all: bool,
+    pub has_aggregate: bool,
     pub where_clause: *const c_char,
     pub error: *const c_char,
     pub native_parsed: bool,
     pub at_references: *mut YardstickMeasureReference,
     pub at_reference_count: usize,
+    pub measure_binding_error: *const c_char,
+    pub has_join: bool,
+    pub has_sample: bool,
+    pub join_names: *mut *const c_char,
+    pub join_expressions: *mut *const c_char,
+    pub join_name_count: usize,
+    pub join_equalities: *mut YardstickJoinEquality,
+    pub join_equality_count: usize,
+    pub join_alias_sql: *const c_char,
+    pub expands_rows: bool,
+    pub needs_projection: bool,
+    pub volatile_projection: bool,
+    pub replay_query_sql: *const c_char,
+    pub replay_reserved_names: *mut *const c_char,
+    pub replay_reserved_count: usize,
+    pub expanded_group_sql: *const c_char,
 }
 
 /// Parsed expression information
@@ -256,6 +302,7 @@ pub struct YardstickExpressionInfo {
     pub is_identifier: bool,
     pub error: *const c_char,
     pub is_scalar: bool,
+    pub argument_count: usize,
 }
 
 /// Measure definition from CREATE VIEW AS MEASURE
@@ -283,6 +330,8 @@ pub struct YardstickCreateViewInfo {
     pub error: *const c_char,
     pub native_parsed: bool,
     pub metadata_query_sql: *const c_char,
+    pub inherited_query_sql: *const c_char,
+    pub inherited_fact_id: *const c_char,
     pub requires_binding: bool,
 }
 
@@ -329,6 +378,7 @@ pub fn find_query_scopes(sql: &str) -> Option<Vec<QueryScope>> {
                 visible_ctes.push(CStr::from_ptr(*scope.visible_ctes.add(cte)).to_string_lossy().into_owned());
             }
             scopes.push(QueryScope {
+                relation_input: scope.relation_input,
                 start: scope.start_pos as usize,
                 end: scope.end_pos as usize,
                 visible_ctes,
@@ -360,13 +410,18 @@ type FnFindCurrentReferences = unsafe extern "C" fn(*const c_char) -> *mut Yards
 type FnFreeCurrentReferences = unsafe extern "C" fn(*mut YardstickCurrentReferenceList);
 static FN_FIND_CURRENT_REFERENCES: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static FN_FREE_CURRENT_REFERENCES: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-type FnCurrentWhereIsSingleValued = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) -> i32;
-static FN_CURRENT_WHERE_IS_SINGLE_VALUED: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
+type FnCurrentChoices = unsafe extern "C" fn(
+    *const c_char, *const c_char, *const c_char, *const c_char, *mut *mut c_char,
+) -> *mut c_char;
+static FN_CURRENT_CHOICES: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
+type FnCurrentDomain = unsafe extern "C" fn(*const c_char, *const c_char, bool) -> *mut c_char;
+static FN_CURRENT_DOMAIN: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 type FnExpressionsEqual = unsafe extern "C" fn(*const c_char, *const c_char) -> i32;
 static FN_EXPRESSIONS_EQUAL: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 type FnRewriteVisibleFilter = unsafe extern "C" fn(
     *const c_char, *const c_char, *const *const c_char, *const *const c_char, usize,
-    *const *const c_char, usize, *mut *mut c_char,
+    *const *const c_char, usize, *const *const c_char, usize, *const *const c_char, usize,
+    *mut *mut c_char, *mut *mut c_char,
 ) -> *mut c_char;
 static FN_REWRITE_VISIBLE_FILTER: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 
@@ -377,6 +432,7 @@ pub fn rewrite_visible_filter(
     local_alias: Option<&str>,
     dimension_expressions: &std::collections::HashMap<String, String>,
     excluded_dimensions: &[String],
+    outer_expression: Option<&mut String>,
 ) -> Option<Result<String, String>> {
     let function = FN_REWRITE_VISIBLE_FILTER.load(Ordering::SeqCst);
     if function.is_null() || FN_FREE_STRING.load(Ordering::SeqCst).is_null() {
@@ -392,11 +448,28 @@ pub fn rewrite_visible_filter(
     let excluded = excluded_dimensions.iter().map(|dimension| CString::new(dimension.as_str()).ok())
         .collect::<Option<Vec<_>>>()?;
     let excluded_pointers: Vec<_> = excluded.iter().map(|dimension| dimension.as_ptr()).collect();
+    let bindings = QUERY_BINDING_CTES.with(|ctes| {
+        ctes.borrow().iter().map(|sql| CString::new(sql.as_str()).ok()).collect::<Option<Vec<_>>>()
+    })?;
+    let binding_ptrs: Vec<_> = bindings.iter().map(|sql| sql.as_ptr()).collect();
+    let parents = QUERY_PARENTS.with(|queries| {
+        queries.borrow().iter().map(|sql| CString::new(sql.as_str()).ok()).collect::<Option<Vec<_>>>()
+    })?;
+    let parent_ptrs: Vec<_> = parents.iter().map(|sql| sql.as_ptr()).collect();
     unsafe {
         let function: FnRewriteVisibleFilter = std::mem::transmute(function);
         let mut error = ptr::null_mut();
+        let mut outer = ptr::null_mut();
         let result = function(expression.as_ptr(), local_alias.as_ptr(), names.as_ptr(), expressions.as_ptr(), names.len(),
-            excluded_pointers.as_ptr(), excluded_pointers.len(), &mut error);
+            excluded_pointers.as_ptr(), excluded_pointers.len(), binding_ptrs.as_ptr(), binding_ptrs.len(),
+            parent_ptrs.as_ptr(), parent_ptrs.len(),
+            if outer_expression.is_some() { &mut outer } else { ptr::null_mut() }, &mut error);
+        if !outer.is_null() {
+            if let Some(sql) = outer_expression {
+                *sql = CStr::from_ptr(outer).to_string_lossy().into_owned();
+            }
+            yardstick_free_string(outer);
+        }
         if !error.is_null() {
             let text = CStr::from_ptr(error).to_string_lossy().into_owned();
             yardstick_free_string(error);
@@ -429,19 +502,49 @@ pub fn expressions_equal(left: &str, right: &str) -> Option<bool> {
     (result >= 0).then_some(result == 1)
 }
 
-pub fn current_where_is_single_valued(predicate: &str, dimension: &str, qualifier: Option<&str>) -> Option<bool> {
-    let function = FN_CURRENT_WHERE_IS_SINGLE_VALUED.load(Ordering::SeqCst);
-    if function.is_null() {
+pub fn current_domain(values: &str, type_reference: &str, null_safe: bool) -> Option<String> {
+    let function = FN_CURRENT_DOMAIN.load(Ordering::SeqCst);
+    if function.is_null() || FN_FREE_STRING.load(Ordering::SeqCst).is_null() {
+        return None;
+    }
+    let values = CString::new(values).ok()?;
+    let type_reference = CString::new(type_reference).ok()?;
+    unsafe {
+        let function: FnCurrentDomain = std::mem::transmute(function);
+        let result = function(values.as_ptr(), type_reference.as_ptr(), null_safe);
+        let domain = c_str_to_string(result);
+        if !result.is_null() {
+            yardstick_free_string(result);
+        }
+        domain
+    }
+}
+
+pub fn current_choices(
+    predicate: &str, dimension: &str, qualifier: Option<&str>, type_reference: &str, filters: &mut Vec<String>,
+) -> Option<String> {
+    let function = FN_CURRENT_CHOICES.load(Ordering::SeqCst);
+    if function.is_null() || FN_FREE_STRING.load(Ordering::SeqCst).is_null() {
         return None;
     }
     let predicate = CString::new(predicate).ok()?;
     let dimension = CString::new(dimension).ok()?;
     let qualifier = CString::new(qualifier.unwrap_or("")).ok()?;
-    let result = unsafe {
-        let function: FnCurrentWhereIsSingleValued = std::mem::transmute(function);
-        function(predicate.as_ptr(), dimension.as_ptr(), qualifier.as_ptr())
-    };
-    (result >= 0).then_some(result == 1)
+    let type_reference = CString::new(type_reference).ok()?;
+    unsafe {
+        let function: FnCurrentChoices = std::mem::transmute(function);
+        let mut residual = ptr::null_mut();
+        let result = function(predicate.as_ptr(), dimension.as_ptr(), qualifier.as_ptr(), type_reference.as_ptr(), &mut residual);
+        if !residual.is_null() {
+            filters.push(CStr::from_ptr(residual).to_string_lossy().into_owned());
+            yardstick_free_string(residual);
+        }
+        let choices = c_str_to_string(result);
+        if !result.is_null() {
+            yardstick_free_string(result);
+        }
+        choices
+    }
 }
 
 pub struct CurrentReference {
@@ -491,7 +594,7 @@ pub fn find_current_references(expression: &str) -> Option<Result<Vec<CurrentRef
 type FnFindAggregates = unsafe extern "C" fn(*const c_char) -> *mut YardstickAggregateCallList;
 type FnFreeAggregateList = unsafe extern "C" fn(*mut YardstickAggregateCallList);
 type FnParseSelect = unsafe extern "C" fn(
-    *const c_char, *const *const c_char, usize,
+    *const c_char, *const *const c_char, usize, bool,
 ) -> *mut YardstickSelectInfo;
 type FnFreeSelectInfo = unsafe extern "C" fn(*mut YardstickSelectInfo);
 type FnParseExpression = unsafe extern "C" fn(*const c_char) -> *mut YardstickExpressionInfo;
@@ -561,7 +664,8 @@ pub extern "C" fn yardstick_init_parser_ffi(
     expand_aggregate_call: FnExpandAggregateCall,
     find_current_references: FnFindCurrentReferences,
     free_current_references: FnFreeCurrentReferences,
-    current_where_is_single_valued: FnCurrentWhereIsSingleValued,
+    current_choices: FnCurrentChoices,
+    current_domain: FnCurrentDomain,
     expressions_equal: FnExpressionsEqual,
     find_query_scopes: FnFindQueryScopes,
     free_query_scopes: FnFreeQueryScopes,
@@ -587,7 +691,8 @@ pub extern "C" fn yardstick_init_parser_ffi(
     FN_EXPAND_AGGREGATE_CALL.store(expand_aggregate_call as *mut (), Ordering::SeqCst);
     FN_FIND_CURRENT_REFERENCES.store(find_current_references as *mut (), Ordering::SeqCst);
     FN_FREE_CURRENT_REFERENCES.store(free_current_references as *mut (), Ordering::SeqCst);
-    FN_CURRENT_WHERE_IS_SINGLE_VALUED.store(current_where_is_single_valued as *mut (), Ordering::SeqCst);
+    FN_CURRENT_CHOICES.store(current_choices as *mut (), Ordering::SeqCst);
+    FN_CURRENT_DOMAIN.store(current_domain as *mut (), Ordering::SeqCst);
     FN_EXPRESSIONS_EQUAL.store(expressions_equal as *mut (), Ordering::SeqCst);
     FN_FIND_QUERY_SCOPES.store(find_query_scopes as *mut (), Ordering::SeqCst);
     FN_FREE_QUERY_SCOPES.store(free_query_scopes as *mut (), Ordering::SeqCst);
@@ -885,14 +990,14 @@ unsafe fn yardstick_free_aggregate_list(list: *mut YardstickAggregateCallList) {
     call_ffi!(FN_FREE_AGGREGATE_LIST, FnFreeAggregateList, list)
 }
 
-unsafe fn yardstick_parse_select(sql: *const c_char) -> *mut YardstickSelectInfo {
+unsafe fn yardstick_parse_select(sql: *const c_char, fact_projection: bool) -> *mut YardstickSelectInfo {
     let bindings = QUERY_BINDING_CTES.with(|ctes| {
         ctes.borrow().iter().map(|query| CString::new(query.as_str()).ok())
             .collect::<Option<Vec<_>>>()
     });
     let Some(bindings) = bindings else { return ptr::null_mut(); };
     let queries: Vec<_> = bindings.iter().map(|query| query.as_ptr()).collect();
-    call_ffi!(FN_PARSE_SELECT, FnParseSelect, sql, queries.as_ptr(), queries.len())
+    call_ffi!(FN_PARSE_SELECT, FnParseSelect, sql, queries.as_ptr(), queries.len(), fact_projection)
 }
 
 unsafe fn yardstick_free_select_info(info: *mut YardstickSelectInfo) {
@@ -967,6 +1072,7 @@ pub enum AtType {
     Set,
     Where,
     Visible,
+    SetIn,
 }
 
 impl From<YardstickAtType> for AtType {
@@ -976,6 +1082,7 @@ impl From<YardstickAtType> for AtType {
             YardstickAtType::AllGlobal => AtType::AllGlobal,
             YardstickAtType::AllDim => AtType::AllDim,
             YardstickAtType::Set => AtType::Set,
+            YardstickAtType::SetIn => AtType::SetIn,
             YardstickAtType::Where => AtType::Where,
             YardstickAtType::Visible => AtType::Visible,
         }
@@ -989,6 +1096,7 @@ impl From<AtType> for YardstickAtType {
             AtType::AllGlobal => YardstickAtType::AllGlobal,
             AtType::AllDim => YardstickAtType::AllDim,
             AtType::Set => YardstickAtType::Set,
+            AtType::SetIn => YardstickAtType::SetIn,
             AtType::Where => YardstickAtType::Where,
             AtType::Visible => YardstickAtType::Visible,
         }
@@ -1060,6 +1168,8 @@ pub struct AggregateCall {
     pub call_sql: Option<String>,
     pub is_window: bool,
     pub has_decorations: bool,
+    pub export_state: bool,
+    pub argument_start: u32,
 }
 
 /// Safe wrapper for SELECT item information
@@ -1072,6 +1182,7 @@ pub struct SelectItem {
     pub is_aggregate: bool,
     pub is_star: bool,
     pub is_measure_ref: bool,
+    pub parameter_scalar: bool,
     pub contains_subquery: bool,
     pub contains_window: bool,
     pub reference_column: Option<String>,
@@ -1094,10 +1205,19 @@ pub struct MeasureReference {
     pub qualifier: Option<String>,
     pub start_pos: u32,
     pub end_pos: u32,
+    pub replacement: Option<String>,
+    pub in_where: bool,
+    pub star: bool,
+    pub expand_alias: bool,
+    pub outer_capture: bool,
+    pub lambda_start: u32,
+    pub lambda_end: u32,
+    pub volatile_start: u32,
+    pub volatile_end: u32,
 }
 
 /// Safe wrapper for SELECT clause information
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SelectInfo {
     pub items: Vec<SelectItem>,
     pub tables: Vec<TableRef>,
@@ -1105,9 +1225,22 @@ pub struct SelectInfo {
     pub group_by_cols: Vec<String>,
     pub has_group_by: bool,
     pub group_by_all: bool,
+    pub has_aggregate: bool,
     pub where_clause: Option<String>,
     pub native_parsed: bool,
     pub at_references: Vec<MeasureReference>,
+    pub measure_binding_error: Option<String>,
+    pub has_join: bool,
+    pub has_sample: bool,
+    pub join_columns: std::collections::HashMap<String, String>,
+    pub join_equalities: std::collections::HashMap<(String, String), Option<String>>,
+    pub join_alias_sql: Option<String>,
+    pub expands_rows: bool,
+    pub needs_projection: bool,
+    pub volatile_projection: bool,
+    pub replay_query_sql: Option<String>,
+    pub replay_reserved_names: Vec<String>,
+    pub expanded_group_sql: Option<String>,
 }
 
 /// Safe wrapper for expression information
@@ -1120,6 +1253,7 @@ pub struct ExpressionInfo {
     pub is_identifier: bool,
     /// Syntactic independence from column references and subqueries, not foldability.
     pub is_scalar: bool,
+    pub argument_count: usize,
 }
 
 /// Safe wrapper for measure definition
@@ -1144,6 +1278,8 @@ pub struct CreateViewInfo {
     pub native_parsed: bool,
     pub error: Option<String>,
     pub metadata_query_sql: Option<String>,
+    pub inherited_query_sql: Option<String>,
+    pub inherited_fact_id: Option<String>,
 }
 
 /// Replacement operation (safe Rust type)
@@ -1264,6 +1400,8 @@ pub(crate) fn find_aggregates_with_source(
                 call_sql: c_str_to_string(call.call_sql),
                 is_window: call.is_window,
                 has_decorations: call.has_decorations,
+                export_state: call.export_state,
+                argument_start: call.argument_start,
             });
         }
 
@@ -1284,13 +1422,17 @@ pub(crate) fn find_aggregates_with_source(
 /// assert!(info.has_group_by);
 /// ```
 pub fn parse_select(sql: &str) -> Result<SelectInfo, String> {
+    parse_select_info(sql, false)
+}
+
+pub fn parse_select_info(sql: &str, fact_projection: bool) -> Result<SelectInfo, String> {
     if FN_PARSE_SELECT.load(Ordering::SeqCst).is_null() {
         return Err("Parser FFI not initialized".to_string());
     }
     let c_sql = CString::new(sql).map_err(|e| format!("Invalid SQL string: {e}"))?;
 
     unsafe {
-        let info_ptr = yardstick_parse_select(c_sql.as_ptr());
+        let info_ptr = yardstick_parse_select(c_sql.as_ptr(), fact_projection);
         if info_ptr.is_null() {
             return Err("Failed to parse SELECT".to_string());
         }
@@ -1316,6 +1458,7 @@ pub fn parse_select(sql: &str) -> Result<SelectInfo, String> {
                 is_aggregate: item.is_aggregate,
                 is_star: item.is_star,
                 is_measure_ref: item.is_measure_ref,
+                parameter_scalar: item.parameter_scalar,
                 contains_subquery: item.contains_subquery,
                 contains_window: item.contains_window,
                 reference_column: c_str_to_string(item.reference_column),
@@ -1357,6 +1500,15 @@ pub fn parse_select(sql: &str) -> Result<SelectInfo, String> {
                 qualifier: c_str_to_string(reference.qualifier),
                 start_pos: reference.start_pos,
                 end_pos: reference.end_pos,
+                replacement: c_str_to_string(reference.replacement),
+                in_where: reference.in_where,
+                star: reference.star,
+                expand_alias: reference.expand_alias,
+                outer_capture: reference.outer_capture,
+                lambda_start: reference.lambda_start,
+                lambda_end: reference.lambda_end,
+                volatile_start: reference.volatile_start,
+                volatile_end: reference.volatile_end,
             });
         }
 
@@ -1367,9 +1519,29 @@ pub fn parse_select(sql: &str) -> Result<SelectInfo, String> {
             group_by_cols,
             has_group_by: info.has_group_by,
             group_by_all: info.group_by_all,
+            has_aggregate: info.has_aggregate,
             where_clause: c_str_to_string(info.where_clause),
             native_parsed: info.native_parsed,
             at_references,
+            measure_binding_error: c_str_to_string(info.measure_binding_error),
+            has_join: info.has_join,
+            join_alias_sql: c_str_to_string(info.join_alias_sql),
+            has_sample: info.has_sample,
+            expands_rows: info.expands_rows,
+            needs_projection: info.needs_projection,
+            volatile_projection: info.volatile_projection,
+            replay_query_sql: c_str_to_string(info.replay_query_sql),
+            expanded_group_sql: c_str_to_string(info.expanded_group_sql),
+            replay_reserved_names: (0..info.replay_reserved_count)
+                .filter_map(|i| c_str_to_string(*info.replay_reserved_names.add(i)))
+                .collect(),
+            join_columns: (0..info.join_name_count).filter_map(|i| {
+                Some((c_str_to_string(*info.join_names.add(i))?, c_str_to_string(*info.join_expressions.add(i))?))
+            }).collect(),
+            join_equalities: (0..info.join_equality_count).filter_map(|i| {
+                let pair = &*info.join_equalities.add(i);
+                Some(((c_str_to_string(pair.source)?, c_str_to_string(pair.outer_key)?), c_str_to_string(pair.inner_key)))
+            }).collect(),
         };
 
         yardstick_free_select_info(info_ptr);
@@ -1413,6 +1585,7 @@ pub fn parse_expression(expr: &str) -> Result<ExpressionInfo, String> {
             is_aggregate: info.is_aggregate,
             is_identifier: info.is_identifier,
             is_scalar: info.is_scalar,
+            argument_count: info.argument_count,
         };
 
         yardstick_free_expression_info(info_ptr);
@@ -1470,6 +1643,8 @@ pub fn parse_create_view(sql: &str) -> Result<CreateViewInfo, String> {
             native_parsed: info.native_parsed,
             error: c_str_to_string(info.error),
             metadata_query_sql: c_str_to_string(info.metadata_query_sql),
+            inherited_query_sql: c_str_to_string(info.inherited_query_sql),
+            inherited_fact_id: c_str_to_string(info.inherited_fact_id),
         };
 
         yardstick_free_create_view_info(info_ptr);
@@ -1730,6 +1905,7 @@ mod tests {
         assert_eq!(AtType::from(YardstickAtType::AllGlobal), AtType::AllGlobal);
         assert_eq!(AtType::from(YardstickAtType::AllDim), AtType::AllDim);
         assert_eq!(AtType::from(YardstickAtType::Set), AtType::Set);
+        assert_eq!(AtType::from(YardstickAtType::SetIn), AtType::SetIn);
         assert_eq!(AtType::from(YardstickAtType::Where), AtType::Where);
         assert_eq!(AtType::from(YardstickAtType::Visible), AtType::Visible);
 

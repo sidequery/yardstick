@@ -1,0 +1,222 @@
+# name: test/sql/native_third_clauses.test
+# description: Validate aggregate inputs and resolve clauses at their owning grain
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table clause_facts(y int,r varchar,a int);
+
+statement ok
+insert into clause_facts values (1,'N',10),(1,'N',20),(1,'S',7),(2,'N',50);
+
+statement ok
+create view clause_v as select y,r,sum(a) as measure m,count(*) as measure n from clause_facts;
+
+# T50. All inputs of aggregates and windows must be validated, including
+# ordering, filters, frame keys and captures from an enclosing SELECT.
+statement error
+select y,count(*) filter(where m>10) from clause_v group by y;
+----
+A bare measure cannot be used
+
+statement error
+select first(y order by m desc) from clause_v;
+----
+A bare measure cannot be used
+
+statement error
+select y,row_number() over(order by m desc) from clause_v;
+----
+A bare measure cannot be used
+
+statement error
+select rank() over(partition by m order by y) from clause_v;
+----
+A bare measure cannot be used
+
+statement error
+select sum(y) over(order by r rows between m preceding and current row) from clause_v;
+----
+A bare measure cannot be used
+
+statement error
+select y,aggregate(m) filter(where n=2) from clause_v;
+----
+A bare measure cannot be used
+
+statement error
+select aggregate(m order by n) from clause_v;
+----
+A bare measure cannot be used
+
+statement error
+select aggregate(m) over(partition by n) from clause_v;
+----
+A bare measure cannot be used
+
+statement error
+select count(*) from clause_v group by m;
+----
+A measure cannot be used as a GROUP BY key
+
+statement error
+select m as k,count(*) from clause_v group by 1;
+----
+A measure cannot be used as a GROUP BY key
+
+statement error
+select m as k,count(*) from clause_v group by k;
+----
+A measure cannot be used as a GROUP BY key
+
+statement error
+select count(*) from clause_v group by aggregate(m);
+----
+A measure cannot be used as a GROUP BY key
+
+statement error
+select m as k,sum(k) from clause_v;
+----
+A bare measure cannot be used
+
+statement error
+select y,m+(select sum(v.n)) from clause_v v;
+----
+A bare measure cannot be used
+
+statement error
+select y,m+(select sum(x+v.n) from (values(1)) d(x)) from clause_v v;
+----
+A bare measure cannot be used
+
+query II rowsort
+select y,m+(select sum(n) from (values(1)) d(n)) from clause_v;
+----
+1	38
+2	51
+
+query III rowsort
+select y,aggregate(m) filter(where r='N'),count(*) filter(where y>1) from clause_v group by y;
+----
+1	30	0
+2	50	1
+
+# T51. ORDER BY and HAVING evaluate direct measures before forwarding
+# them, including when a clause itself introduces the implicit grouping.
+query II
+with w as (select y,m as k from clause_v order by k desc,y limit 1)
+select y,aggregate(k) from w;
+----
+2	50
+
+query II
+with w as (select y,m as k from clause_v order by 2 desc,y limit 1)
+select y,aggregate(k) from w;
+----
+2	50
+
+query II
+with w as (select y,m as k from clause_v having k>35)
+select y,aggregate(k) from w order by y;
+----
+1	37
+2	50
+
+query II
+with w as (select n as k,y from clause_v group by y order by all asc limit 1)
+select y,aggregate(k) from w;
+----
+2	1
+
+query II
+with w as (select n as k,y from clause_v group by y order by all desc nulls last limit 1)
+select y,aggregate(k) from w;
+----
+1	3
+
+query II
+with w as (select n as k,y from clause_v group by y order by /* all */ all asc limit all offset 1)
+select y,aggregate(k) from w;
+----
+1	3
+
+query II
+with w as (select y,m as n from clause_v group by y having n>35)
+select y,aggregate(n) from w order by y;
+----
+1	37
+2	50
+
+query II
+with w as (select y,m as n from clause_v group by y order by n+1 desc,y limit 1)
+select y,aggregate(n) from w;
+----
+2	50
+
+query II
+with w as (select m as n,n as m,y from clause_v group by y order by n desc,y limit 1)
+select y,aggregate(n) from w;
+----
+2	50
+
+query II
+with w as (select * exclude(r,n) from clause_v order by 2 desc,y limit 1)
+select y,aggregate(m) from w;
+----
+2	50
+
+query II
+with w as (select * exclude(r,n) from clause_v having m>40)
+select y,aggregate(m) from w;
+----
+2	50
+
+# A grouped dimension wins in HAVING and compound ORDER BY expressions.
+query II
+with w as (select m as y,y as yr from clause_v group by all having y=1)
+select yr,aggregate(y) from w;
+----
+1	37
+
+query II
+with w as (select n as y,y as yr from clause_v group by y order by y+1 desc limit 1)
+select yr,aggregate(y) from w;
+----
+2	1
+
+query II
+with w as (select n as y,y as yr from clause_v group by y order by y desc limit 1)
+select yr,aggregate(y) from w;
+----
+1	3
+
+# T52. Aggregate and window outputs are dimensions of the exposed row.
+statement ok
+create view clause_g as select max(a) as mx,count(*) as measure c from clause_facts group by y;
+
+query II
+select mx,aggregate(c) from clause_g where c>1;
+----
+20	3
+
+statement ok
+create view clause_h as select y,row_number() over(order by a) as z,count(*) as measure c from clause_facts;
+
+query I
+select z from clause_h where c=1 order by z;
+----
+1
+2
+3
+4
+
+statement ok
+create view clause_renamed(hi,ct) as select max(a) as mx,count(*) as measure c from clause_facts group by y;
+
+query II
+select hi,aggregate(ct) from clause_renamed where ct>1;
+----
+20	3

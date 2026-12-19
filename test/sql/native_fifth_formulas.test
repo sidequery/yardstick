@@ -1,0 +1,168 @@
+# name: test/sql/native_fifth_formulas.test
+# description: Preserve declaration input scopes, output slots and UNION modifier inputs
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table t as select * from (values (1,10,'N'),(1,20,'S'),(2,40,'N'),(2,80,'S')) f(y,x,r);
+
+statement ok
+create view a as select y,sum(x) as measure m from t;
+
+# V58. Nested aliases cannot capture the caller's grouping key or SET value.
+statement ok
+create view v as select y,sum(x) as measure m,
+    (select m from (values(1)) v(y)) as measure b,
+    (select m at(set y=y-1) from (values(1)) v(y)) as measure p
+from t;
+
+query III rowsort
+select y,aggregate(b),aggregate(p) from v group by y;
+----
+1	30	NULL
+2	120	30
+
+query III rowsort
+select y,aggregate(b),aggregate(p) from v q group by y;
+----
+1	30	NULL
+2	120	30
+
+# V59. A struct field named like the table is still part of the column path.
+statement ok
+create table d as select 10 x,struct_pack(d:=struct_pack(x:=100)) obj;
+
+statement ok
+create view paths as select sum(obj.d.x) as measure b,sum(d.obj.d.x) as measure c from d;
+
+query II
+select aggregate(b),aggregate(c) from paths;
+----
+100	100
+
+statement ok
+create view alias_root as select sum(obj.d.x) as measure b from d obj;
+
+query I
+select aggregate(b) from alias_root;
+----
+100
+
+# V60. A lambda-dependent call cannot be evaluated outside the lambda.
+statement error
+create view bad_filter as select y,sum(x) as measure m,
+    list_transform([1],lambda y:aggregate(m) filter(where y=1))[1] as measure b from t;
+----
+cannot depend on a lambda parameter
+
+statement error
+create view bad_set as select y,sum(x) as measure m,
+    list_transform([1],lambda y:aggregate(m) at(set y=y))[1] as measure b from t;
+----
+cannot depend on a lambda parameter
+
+statement ok
+create view independent as select y,sum(x) as measure m,
+    list_transform([1],lambda y:y+m)[1] as measure b from t;
+
+query II rowsort
+select y,aggregate(b) from independent group by y;
+----
+1	31
+2	121
+
+# V61. Only declaring inputs and legal earlier aliases can bind in the aggregate.
+statement error
+create view bad_filter as select y,sum(x) filter(where typo=1) as measure b from t;
+----
+typo
+
+statement ok
+create view renamed as select y as z,sum(x) filter(where z=1) as measure b,
+    b at(all) as measure c from t;
+
+query III rowsort
+select z,aggregate(b) at(all),aggregate(c) from renamed group by z;
+----
+1	30	30
+2	30	30
+
+statement ok
+create view nested_alias as select y as z,
+    sum(x) filter(where exists(select 1 from (values(2)) d(y) where z=1)) as measure b,
+    sum(x) filter(where list_contains(list_transform([2],lambda y:z),1)) as measure c,
+    sum(x) filter(where exists(select 1 from (values(2)) d(y) where t.y=1)) as measure d from t;
+
+query III
+select aggregate(b),aggregate(c),aggregate(d) from nested_alias;
+----
+30	30	30
+
+# V62. Each declaration uses its own deduplicated view output ordinal.
+statement ok
+create view dup_dim as select y,x as m,sum(x) as measure m from t;
+
+query III rowsort
+select * from dup_dim;
+----
+1	10	10
+1	20	20
+2	40	40
+2	80	80
+
+statement ok
+create view dup_measure as select y,sum(x) as measure m,sum(x)*2 as measure m from t;
+
+query III rowsort
+select y,m,m_1 from dup_measure;
+----
+1	30	60
+2	120	240
+
+# V63. Literal subscripts and struct extraction consume the entire reference.
+statement ok
+create view fields as select y,h['m']*2 as measure b,abs((h)['m']) as measure c,
+    struct_extract(h,'m') as measure e from a h;
+
+query IIII rowsort
+select y,aggregate(b),aggregate(c),aggregate(e) from fields group by y;
+----
+1	60	30	30
+2	240	120	120
+
+# V68. Ordinary field access in a UNION decoration does not select a whole row.
+statement ok
+create view decorated as
+select y,sum(y) as measure r,aggregate(r) filter(where h['y']=1) as measure b from a h where y=1
+union all
+select y,sum(y) as measure r,aggregate(r) filter(where h['y']=1) as measure b from a h where y=2;
+
+query II rowsort
+select y,aggregate(b) from decorated group by y;
+----
+1	2
+2	NULL
+
+# V69. Unprojected dimensions in both WHERE and SET survive UNION lowering.
+statement ok
+create view hidden as
+select y,sum(x) as measure m,m at(where r='N') as measure b,m at(set r='N') as measure c from t where y=1
+union all
+select y,sum(x) as measure m,m at(where r='N') as measure b,m at(set r='N') as measure c from t where y=2;
+
+query III rowsort
+select y,aggregate(b),aggregate(c) from hidden group by y;
+----
+1	50	10
+2	50	40
+
+statement error
+create view qualified_hidden as
+select y,sum(x) as measure m,m at(where t.r='N') as measure b from t where y=1
+union all
+select y,sum(x) as measure m,m at(where t.r='N') as measure b from t where y=2;
+----
+Use unqualified dimensions in measure UNION modifiers

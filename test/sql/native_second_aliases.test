@@ -1,0 +1,203 @@
+# name: test/sql/native_second_aliases.test
+# description: Aliases and ordinals evaluate projected measures in the owning SELECT.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table alias_facts(y int, d int, x int);
+
+statement ok
+insert into alias_facts values (1,1,10),(1,2,20),(2,1,40);
+
+statement ok
+create view alias_v as select y,d,sum(x) as measure m from alias_facts;
+
+# S10. ORDER BY and HAVING evaluate the grouped measure before forwarding it.
+query II
+with a as (select y,m as k from alias_v group by y order by k desc,y asc limit 1)
+select y,aggregate(k) from a;
+----
+2	40
+
+query II
+with a as (select y,m as k from alias_v group by y order by 2 desc,y asc limit 1)
+select y,aggregate(k) from a;
+----
+2	40
+
+query II
+with a as (select y,m as k from alias_v group by y having k>35)
+select y,aggregate(k) from a;
+----
+2	40
+
+query II
+with a as (select y,m as k from alias_v group by y order by m desc,y asc limit 1)
+select y,aggregate(k) from a;
+----
+2	40
+
+query II
+with a as (select y,m as k from alias_v group by y order by k desc,y asc limit 1)
+select y,aggregate(k) over () from a;
+----
+2	40
+
+query II
+with a as (select y,m as k from alias_v group by y having k+1>35)
+select y,aggregate(k) over () from a;
+----
+2	40
+
+query II
+with a as (select y,m as k from alias_v group by all order by k desc,y asc limit 1)
+select y,aggregate(k) from a;
+----
+2	40
+
+query II
+with a as (select y,m as k from alias_v group by y order by 1 asc limit 1)
+select y,aggregate(k) from a;
+----
+1	30
+
+# HAVING retains a grouped input key whose name collides with an alias.
+query II
+select m as y, y as yr from alias_v group by y having y=1;
+----
+30	1
+
+query II
+with a as (select * exclude(m),m as k from alias_v group by all order by 3 desc,y asc limit 1)
+select y,aggregate(k) from a;
+----
+2	40
+
+query II
+with a as (select * exclude(m),m as k from alias_v group by all order by 2 desc,y asc limit 1)
+select y,aggregate(k) from a;
+----
+1	20
+
+query II
+with a as (select * from alias_v group by all order by 3 desc,y asc limit 1)
+select y,aggregate(m) from a;
+----
+2	40
+
+query II
+with a as (select * from alias_v group by all order by m desc,y asc limit 1)
+select y,aggregate(m) from a;
+----
+2	40
+
+# S17. An inline declaration already owns the inherited measure's formula.
+query III
+with a as (select y,m as k,count(*) as measure n from alias_v group by y having k>35)
+select y,aggregate(n),aggregate(k) from a;
+----
+2	1	40
+
+query III
+with a as (select y,m as k,count(*) as measure n from alias_v group by y order by k desc,y asc limit 1)
+select y,aggregate(n),aggregate(k) from a;
+----
+2	1	40
+
+query III
+with a as (select y,m as k,count(*) as measure n from alias_v group by y order by 2 desc,y asc limit 1)
+select y,aggregate(n),aggregate(k) from a;
+----
+2	1	40
+
+query III
+with a as (select y,m as k,count(*) as measure n from alias_v group by all having k>35)
+select y,aggregate(n),aggregate(k) from a;
+----
+2	1	40
+
+statement ok
+create view alias_ranked as select y,m as k,count(*) as measure n
+from alias_v group by all order by k desc,y asc limit 1;
+
+query III
+select y,aggregate(n),aggregate(k) from alias_ranked;
+----
+2	1	40
+
+query III rowsort
+with a as (select y,m,count(*) as measure n from alias_v group by y)
+select y,aggregate(n),aggregate(m) from a;
+----
+1	2	30
+2	1	40
+
+query III rowsort
+with a as (select y,m as k,count(*) as measure n from alias_v group by y)
+select y,aggregate(n) over (),aggregate(k) over () from a;
+----
+1	3	70
+2	3	70
+
+statement ok
+create view alias_grouped as select y,m,count(*) as measure n from alias_v group by y;
+
+query III rowsort
+select y,aggregate(n),aggregate(m) from alias_grouped;
+----
+1	2	30
+2	1	40
+
+statement error
+select y,any_value(m) from alias_v group by y;
+----
+A bare measure cannot be used
+
+# S30. Earlier SELECT aliases are visible to AGGREGATE and AT.
+statement ok
+create table alias_sales(y int,region varchar,a int);
+
+statement ok
+insert into alias_sales values (1,'N',10),(1,'N',20),(1,'S',7),(2,'N',50);
+
+statement ok
+create view alias_metrics as select y,region,sum(a) as measure m,count(*) as measure n from alias_sales;
+
+query III rowsort
+select y,m+1 as x,aggregate(x) as total from alias_metrics;
+----
+1	38	38
+2	51	51
+
+query III rowsort
+select y,m+1 as x,aggregate(m+1) as total from alias_metrics;
+----
+1	38	38
+2	51	51
+
+query III rowsort
+select y,m+1 as x,aggregate(x) as total from alias_metrics where region='N';
+----
+1	38	31
+2	51	51
+
+query III rowsort
+select y,m+1 as n,aggregate(n) as total from alias_metrics;
+----
+1	38	3
+2	51	1
+
+query III rowsort
+select y,m+1 as x,x at(all) as total from alias_metrics where region='N';
+----
+1	38	88
+2	51	88
+
+query IIII rowsort
+select y,m+1 as x,x+1 as xx,aggregate(xx) as total from alias_metrics where region='N';
+----
+1	38	39	32
+2	51	52	52

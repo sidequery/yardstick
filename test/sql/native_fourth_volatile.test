@@ -1,0 +1,181 @@
+# name: test/sql/native_fourth_volatile.test
+# description: A volatile AT choice belongs to the original scalar evaluation context.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE volatile_context_facts AS SELECT * FROM
+    (VALUES (1,'N',10),(1,'S',20),(2,'N',40),(2,'S',80)) f(y,r,x);
+
+statement ok
+CREATE VIEW volatile_context AS
+SELECT y,r,sum(x) AS MEASURE m,count(*) AS MEASURE n FROM volatile_context_facts;
+
+# F44. A repeated operand of the same compound AT observes the same
+# assignment. Both explicit and bare compound operands are supported.
+statement ok
+CREATE SEQUENCE compound_in;
+
+query I
+SELECT AGGREGATE(m-m) AT (SET y IN (nextval('compound_in'))) FROM volatile_context;
+----
+0
+
+query I
+SELECT currval('compound_in');
+----
+1
+
+statement ok
+CREATE SEQUENCE compound_set;
+
+query I
+SELECT (m+m) AT (SET y=nextval('compound_set')) FROM volatile_context;
+----
+60
+
+query I
+SELECT currval('compound_set');
+----
+1
+
+# SET removes the last dimension, but each original group must still
+# execute its own assignment. Group evaluation order is unspecified.
+statement ok
+CREATE SEQUENCE grouped_in;
+
+query I rowsort
+SELECT AGGREGATE(m) AT (SET y IN (nextval('grouped_in')))
+FROM volatile_context GROUP BY y;
+----
+120
+30
+
+query I
+SELECT currval('grouped_in');
+----
+2
+
+statement ok
+CREATE SEQUENCE grouped_compound;
+
+query II rowsort
+SELECT y,AGGREGATE(m-m) AT (SET y=nextval('grouped_compound'))
+FROM volatile_context GROUP BY y;
+----
+1	0
+2	0
+
+query I
+SELECT currval('grouped_compound');
+----
+2
+
+# Distinct expressions can have independent source contexts. Reject before
+# distributing a volatile assignment. Stable distribution remains valid.
+statement ok
+CREATE SEQUENCE distinct_inputs;
+
+statement error
+SELECT AGGREGATE(m+n) AT (SET y=nextval('distinct_inputs')) FROM volatile_context;
+----
+Cannot distribute a volatile AT
+
+query I
+SELECT nextval('distinct_inputs');
+----
+1
+
+query I
+SELECT AGGREGATE(m+n) AT (SET y=1) FROM volatile_context;
+----
+32
+
+# A derived formula can have several independently shifted recomputations.
+# Its inherited assignment is still evaluated only once.
+statement ok
+CREATE VIEW volatile_pair AS SELECT y,r,sum(x) AS MEASURE a,
+    a AT (SET y=1)+a AS MEASURE p FROM volatile_context_facts;
+
+statement ok
+CREATE SEQUENCE inherited_choice;
+
+query I
+SELECT AGGREGATE(p) AT (SET r=if(nextval('inherited_choice')=1,'N','S')) FROM volatile_pair;
+----
+60
+
+query I
+SELECT currval('inherited_choice');
+----
+1
+
+# An unrelated grouping key distinguishes evaluation contexts without
+# becoming a filter on this measure.
+statement ok
+CREATE SEQUENCE joined_groups;
+
+query I rowsort
+SELECT AGGREGATE(m) AT (SET y IN (nextval('joined_groups')))
+FROM volatile_context CROSS JOIN (VALUES ('a'),('b')) d(k) GROUP BY d.k;
+----
+120
+30
+
+query I
+SELECT currval('joined_groups');
+----
+2
+
+# Independent AT clauses must not be collapsed into one evaluation.
+statement ok
+CREATE SEQUENCE independent_choices;
+
+query I
+SELECT (m+m) AT (SET y=nextval('independent_choices'))
+     + (m+m) AT (SET y=nextval('independent_choices')) FROM volatile_context;
+----
+300
+
+query I
+SELECT currval('independent_choices');
+----
+2
+
+statement ok
+PRAGMA disable_optimizer;
+
+statement ok
+CREATE SEQUENCE macro_choices;
+
+statement ok
+CREATE MACRO choose_year() AS nextval('macro_choices');
+
+query I
+SELECT (m-m) AT (SET y=choose_year()) FROM volatile_context;
+----
+0
+
+query I
+SELECT currval('macro_choices');
+----
+1
+
+# Sharing the outer result here would also collapse two separate inner
+# assignments. Stop before evaluating either level.
+statement error
+SELECT (m AT (SET y=choose_year()) + m AT (SET y=choose_year()))
+    AT (SET r=if(choose_year()=1,'N','S')) FROM volatile_context;
+----
+Cannot safely share a volatile AT
+
+query I
+SELECT currval('macro_choices');
+----
+1
+
+statement ok
+PRAGMA enable_optimizer;

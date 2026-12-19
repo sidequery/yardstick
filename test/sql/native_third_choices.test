@@ -1,0 +1,137 @@
+# name: test/sql/native_third_choices.test
+# description: Ordered window choices are evaluated once and are independent of matching facts.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE choice_facts AS SELECT * FROM
+    (VALUES (1,'N',10),(1,'S',20),(2,'N',40),(2,'S',80)) f(y,r,x);
+
+statement ok
+CREATE VIEW choice_metrics AS SELECT y,r,SUM(x) AS MEASURE amount FROM choice_facts;
+
+# T33. Each output frame binds its own choices before examining any candidate facts.
+statement ok
+PRAGMA disable_optimizer;
+
+statement ok
+CREATE SEQUENCE choice_seq;
+
+query I rowsort
+SELECT AGGREGATE(amount) OVER () AT (SET y IN (nextval('choice_seq'), NULL))
+FROM choice_metrics;
+----
+120
+30
+NULL
+NULL
+
+query I
+SELECT currval('choice_seq');
+----
+4
+
+# Membership and both CURRENT reads observe the same choice, including when
+# that choice depends on the preceding SET.
+query I rowsort
+SELECT AGGREGATE(amount) OVER () AT (
+    SET y=1 SET y IN (CURRENT y + nextval('choice_seq') % 2, NULL)
+    SET r=if(CURRENT y + CURRENT y = 2, 'N', 'S'))
+FROM choice_metrics;
+----
+10
+10
+80
+80
+
+query I
+SELECT currval('choice_seq');
+----
+8
+
+statement ok
+PRAGMA enable_optimizer;
+
+query I rowsort
+SELECT AGGREGATE(amount) OVER () AT (
+    SET y IN (nextval('choice_seq') - 6) SET y=CURRENT y-2)
+FROM choice_metrics;
+----
+120
+30
+NULL
+NULL
+
+query I
+SELECT currval('choice_seq');
+----
+12
+
+# WHERE reads a frozen choice before replacing its context.
+query I rowsort
+SELECT AGGREGATE(amount) OVER () AT (
+    SET y IN (nextval('choice_seq') - 10) WHERE y=CURRENT y-2)
+FROM choice_metrics;
+----
+120
+30
+NULL
+NULL
+
+query I
+SELECT currval('choice_seq');
+----
+16
+
+# T34. Missing facts neither invalidate a choice nor turn two choices into one.
+query II
+SELECT DISTINCT AGGREGATE(amount) OVER () AT (SET y IN (3) SET y=CURRENT y-1),
+       AGGREGATE(amount) OVER () AT (SET y IN (1,3) SET y=CURRENT y+1)
+FROM choice_metrics;
+----
+120	NULL
+
+query IIII
+SELECT DISTINCT AGGREGATE(amount) OVER () AT (SET y IN (3, '3'::VARCHAR, NULL) SET y=CURRENT y-1),
+       AGGREGATE(amount) OVER () AT (SET y IN (1.5, 3, 9999999999) SET y=CURRENT y-1),
+       AGGREGATE(amount) OVER () AT (SET y IN (NULL) SET y=coalesce(CURRENT y, 2)),
+       AGGREGATE(amount) OVER () AT (SET y=3 SET y=CURRENT y-1)
+FROM choice_metrics;
+----
+120	120	120	120
+
+# VISIBLE still narrows the explicit choices, including on an empty frame.
+query III
+SELECT DISTINCT AGGREGATE(amount) OVER () AT (SET y IN (1,3) VISIBLE SET y=CURRENT y-1),
+       AGGREGATE(amount) OVER () AT (SET y IN (1,3) VISIBLE SET y=CURRENT y+1),
+       AGGREGATE(amount) OVER (ROWS CURRENT ROW EXCLUDE CURRENT ROW)
+           AT (ALL SET y IN (3) SET y=CURRENT y-1)
+FROM choice_metrics WHERE y > 1;
+----
+120	NULL	120
+
+# A frame-dependent expression can choose an absent year, then shift back.
+query ITI rowsort
+SELECT y,r,AGGREGATE(amount) OVER (ORDER BY y ROWS CURRENT ROW) AT (
+    SET y IN (CURRENT y+1) SET y=CURRENT y-1)
+FROM choice_metrics;
+----
+1	N	10
+1	S	20
+2	N	40
+2	S	80
+
+statement ok
+CREATE VIEW choice_strings AS SELECT s,SUM(x) AS MEASURE total
+FROM (VALUES ('01',1),('1',2),('2',4),('02',8)) t(s,x);
+
+query III
+SELECT DISTINCT AGGREGATE(total) OVER () AT (SET s IN (1,2)),
+       AGGREGATE(total) OVER () AT (SET s IN (1) SET s=CURRENT s),
+       AGGREGATE(total) OVER () AT (SET s IN ('01',NULL) SET s=CURRENT s)
+FROM choice_strings;
+----
+15	NULL	1

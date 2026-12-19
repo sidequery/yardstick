@@ -1,0 +1,174 @@
+# name: test/sql/native_third_joins.test
+# description: Joined dimensions, membership and filters retain their original bindings.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE third_facts AS SELECT * FROM (VALUES (1,10),(1,20),(2,40),(3,80),(NULL,160)) t(y,x);
+
+statement ok
+CREATE VIEW third_metrics AS SELECT y,sum(x) AS MEASURE m,count(*) AS MEASURE n FROM third_facts;
+
+statement ok
+CREATE TABLE third_keys AS SELECT * FROM (VALUES (1,'a'),(1,'a'),(2,'b'),(4,'c')) d(y,z);
+
+# T13. A NATURAL key, a transitive equality and a lateral projection
+# partition the measure on exactly the same source dimension.
+query III rowsort
+SELECT k.y,count(*),aggregate(v.m) FROM third_metrics v NATURAL JOIN third_keys k GROUP BY k.y;
+----
+1	4	30
+2	1	40
+
+query III rowsort
+SELECT b.y,count(*),aggregate(a.m)
+FROM third_metrics a JOIN third_keys k ON a.y=k.y JOIN third_keys b ON k.y=b.y GROUP BY b.y;
+----
+1	8	30
+2	1	40
+
+query III rowsort
+SELECT b.y,count(*),aggregate(a.m)
+FROM third_metrics a JOIN LATERAL (SELECT * FROM third_keys k WHERE a.y=k.y) b ON true GROUP BY b.y;
+----
+1	4	30
+2	1	40
+
+query IIII rowsort
+SELECT b.yy,count(*),aggregate(a.m),a.m
+FROM third_metrics a JOIN LATERAL (SELECT k.y AS yy FROM third_keys k WHERE a.y=k.y) b ON true GROUP BY b.yy;
+----
+1	4	30	30
+2	1	40	40
+
+query III rowsort
+SELECT abs(b.y),aggregate(a.m),a.m
+FROM third_metrics a JOIN third_keys k ON a.y=k.y JOIN third_keys b ON k.y=b.y GROUP BY abs(b.y);
+----
+1	30	30
+2	40	40
+
+# The label z does not participate in the equality.
+query TII rowsort
+SELECT b.z,count(*),aggregate(a.m)
+FROM third_metrics a JOIN third_keys k ON a.y=k.y JOIN third_keys b ON k.y=b.y GROUP BY b.z;
+----
+a	8	70
+b	1	70
+
+# T14. Bare measures recognize a merged dimension regardless of join order.
+query IIII rowsort
+SELECT y,count(*),v.m,aggregate(v.m) FROM third_keys k JOIN third_metrics v USING(y) GROUP BY y;
+----
+1	4	30	30
+2	1	40	40
+
+query IIII rowsort
+SELECT y,count(*),v.m,aggregate(v.m) FROM third_metrics v JOIN third_keys k USING(y) GROUP BY y;
+----
+1	4	30	30
+2	1	40	40
+
+query II rowsort
+SELECT k.y,v.m FROM third_metrics v JOIN third_keys k USING(y) GROUP BY k.y;
+----
+1	30
+2	40
+
+query III rowsort
+SELECT y,v.m,aggregate(v.m) FROM third_keys k FULL JOIN third_metrics v USING(y) GROUP BY y;
+----
+1	30	30
+2	40	40
+3	80	80
+4	NULL	NULL
+NULL	160	160
+
+# T15. ALL clears grouping before VISIBLE restores membership.
+query IIII rowsort
+SELECT k.y,count(*),aggregate(v.m) AT (ALL VISIBLE),aggregate(v.m) AT (ALL)
+FROM third_metrics v JOIN third_keys k USING(y) GROUP BY k.y;
+----
+1	4	70	310
+2	1	70	310
+
+query III rowsort
+SELECT k.y,count(*),aggregate(v.m) AT (ALL VISIBLE)
+FROM third_metrics v JOIN third_keys k ON v.y=k.y+1 GROUP BY k.y;
+----
+1	2	120
+2	1	120
+
+# T16. The opposite side can use the original view name as its alias.
+query IIII rowsort
+SELECT third_metrics.y,count(*),a.m,aggregate(a.m) FILTER (WHERE third_metrics.y=1)
+FROM third_metrics a JOIN third_keys third_metrics ON a.y=third_metrics.y+1 GROUP BY third_metrics.y;
+----
+1	2	310	40
+2	1	310	NULL
+
+query IIII rowsort
+SELECT b.y,count(*),a.m,aggregate(a.m) FILTER (WHERE b.y=1)
+FROM third_metrics a JOIN third_keys b ON a.y=b.y+1 GROUP BY b.y;
+----
+1	2	310	40
+2	1	310	NULL
+
+statement error
+SELECT aggregate(a.m) FILTER (WHERE third_metrics.y=1) FROM third_metrics a;
+----
+Referenced table "third_metrics" not found
+
+# T19. Whole-join aliases carry original fact identities through fan-out.
+query IIII rowsort
+SELECT j.y,count(*),aggregate(j.m),aggregate(j.n)
+FROM (third_metrics a JOIN third_keys b USING(y)) j GROUP BY j.y;
+----
+1	4	30	2
+2	1	40	1
+
+query IIII rowsort
+SELECT j.y,count(*),aggregate(j.m),aggregate(j.n)
+FROM (third_keys b LEFT JOIN third_metrics a USING(y)) j GROUP BY j.y;
+----
+1	4	30	2
+2	1	40	1
+4	1	NULL	0
+
+query III
+SELECT count(*),aggregate(j.m),aggregate(j.n) FROM (third_metrics a JOIN third_keys b USING(y)) j;
+----
+5	70	3
+
+# Each scalar call filters the joined rows before collapsing duplicates.
+query IIII
+SELECT count(*),aggregate(v.m) FILTER (WHERE k.z='a'),aggregate(v.n) FILTER (WHERE k.z='a'),
+       aggregate(v.m) FILTER (WHERE k.z='b')
+FROM third_metrics v JOIN third_keys k USING(y);
+----
+5	30	2	40
+
+# SET replaces the query's restriction, leaving the call's own filter intact.
+query II
+SELECT aggregate(v.m) FILTER (WHERE v.y=1) AT (VISIBLE SET v.y=2),
+       aggregate(v.m) FILTER (WHERE v.y=1) AT (VISIBLE ALL)
+FROM third_metrics v JOIN third_keys k USING(y);
+----
+NULL	30
+
+statement ok
+CREATE SEQUENCE third_join_filter_seq;
+
+statement error
+SELECT aggregate(v.m) FILTER (WHERE k.y=nextval('third_join_filter_seq'))
+FROM third_metrics v JOIN third_keys k USING(y);
+----
+volatile or unproven join predicate
+
+query I
+SELECT nextval('third_join_filter_seq');
+----
+1

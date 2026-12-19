@@ -1,0 +1,351 @@
+# name: test/sql/native_fourth_catalog.test
+# description: Resolve view dependencies and mutate only the matched public definition.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table f as select * from (values (1,10),(1,20),(2,40)) t(y,x);
+
+statement ok
+create view m as select y,sum(x) as measure r from f;
+
+# F03. Preserve the attached catalog when a view forwards its own input.
+statement ok
+attach ':memory:' as other;
+
+statement ok
+create table other.f as select 6 y,99 x;
+
+statement ok
+create view other.m as select y,sum(x) as measure r from other.f;
+
+statement ok
+create view other.pp as select y,r as rr from other.main.m;
+
+statement ok
+create view other.pw as select * from other.m;
+
+query II
+select * from other.pp;
+----
+6	99
+
+query I
+select aggregate(r) from other.pw;
+----
+99
+
+statement ok
+use other;
+
+query II
+select * from pp;
+----
+6	99
+
+query II
+select * from pw;
+----
+6	99
+
+statement ok
+use memory;
+
+# F06. A forwarding projection and an explicit call rebind together.
+statement ok
+create view mixed as select y,r,aggregate(r) as rr from m group by y;
+
+statement ok
+prepare read_mixed as select * from mixed order by y;
+
+query III
+execute read_mixed;
+----
+1	30	30
+2	40	40
+
+statement ok
+begin;
+
+statement ok
+create or replace view m as select y,sum(x*10) as measure r from f;
+
+query III
+execute read_mixed;
+----
+1	300	300
+2	400	400
+
+query I
+select aggregate(r) from mixed;
+----
+700
+
+statement ok
+rollback;
+
+query III
+execute read_mixed;
+----
+1	30	30
+2	40	40
+
+# F07. A modifier has the same source bindings as its operand.
+statement ok
+create schema aux;
+
+statement ok
+create table allowed as select 1 y;
+
+statement ok
+create table aux.allowed as select 2 y;
+
+statement ok
+create macro pick() as 1;
+
+statement ok
+create macro aux.pick() as 2;
+
+statement ok
+create view aa as select y,sum(x) as measure r,
+    r at(where y in (select y from allowed)) as measure via_table,
+    r at(where y=pick()) as measure via_macro from f;
+
+statement ok
+create view cte_at as with allowed as (select 2 y)
+select y,sum(x) as measure r,r at(where y in (select y from allowed)) as measure total from f;
+
+query I
+select aggregate(total) from cte_at;
+----
+40
+
+# F08. The retained rows and the physical view must call the same macro.
+statement ok
+create view p as select y,r from m where y=pick();
+
+statement ok
+create view q as select pick()*y as k,r from m;
+
+# F09. A method is a function call with the receiver as its first argument.
+statement ok
+create macro scale_x(t) as t*2;
+
+statement ok
+create macro aux.scale_x(t) as t*100;
+
+statement ok
+create view meth as select sum(x.scale_x()) as measure r,
+    sum((x+1).scale_x()) as measure expr,
+    sum(f.x.scale_x().scale_x()) as measure nested from f;
+
+# F13. A macro in another schema must not displace a built-in.
+statement ok
+create view builtin_abs as select sum(abs(x)) as measure r,count(*) as measure n from f;
+
+statement ok
+create view builtin_dim as select (abs(y)+1),substring(y::varchar from 1) as k,sum(x) as measure r from f;
+
+statement ok
+create view standard_calls as
+select sum(position('0' in trim('x' from concat(x,'x')))) as measure p from f;
+
+statement ok
+create macro aux.abs(z) as z*100;
+
+statement ok
+create macro aux."trim"(z,t) as 'abc';
+
+statement ok
+create macro aux.count_star() as 22;
+
+statement ok
+set schema='aux';
+
+query II
+select aggregate(via_table),aggregate(via_macro) from main.aa;
+----
+30	30
+
+query II
+select * from main.p;
+----
+1	30
+
+query I
+select aggregate(r) from main.p;
+----
+30
+
+query II rowsort
+select k,aggregate(r) from main.q group by k;
+----
+1	30
+2	40
+
+query III
+select aggregate(r),aggregate(expr),aggregate(nested) from main.meth;
+----
+140	146	280
+
+query II
+select aggregate(r),aggregate(n) from main.builtin_abs;
+----
+70	3
+
+query ITI rowsort
+select "(abs(y) + 1)",k,aggregate(r) from main.builtin_dim group by 1,2;
+----
+2	1	30
+3	2	40
+
+query I
+select aggregate(p) from main.standard_calls;
+----
+6
+
+statement ok
+set schema='main';
+
+statement ok
+set yardstick_definition_table='temp.main.defs';
+
+# F14. An unmanaged ordinary view stays in the native catalog.
+statement ok
+create view reg as select 1 as a;
+
+statement ok
+create or replace view reg as select 2 as a;
+
+query I
+select * from reg;
+----
+2
+
+# F02. A public name matching a private positional key is still a public name.
+statement ok
+create view stored as select y,sum(x) as measure r from f;
+
+statement ok
+create view __yardstick_definition_0 as select y,sum(x*4) as measure r from f;
+
+query I
+select aggregate(r) from __yardstick_definition_0;
+----
+280
+
+query I
+select aggregate(r) from main.__yardstick_definition_0;
+----
+280
+
+statement ok
+drop view __yardstick_definition_0;
+
+query T
+select view_name from temp.main.defs where view_name<>'';
+----
+stored
+
+# F01. Identifier equality is ASCII case insensitive, independent of SQL collation.
+statement ok
+create view "Ä" as select sum(x) as measure r from f;
+
+statement ok
+create view "ä" as select sum(x*4) as measure r from f;
+
+statement ok
+create or replace view "ä" as select sum(x*8) as measure r from f;
+
+query I
+select aggregate(r) from "Ä";
+----
+70
+
+query I
+select aggregate(r) from "ä";
+----
+560
+
+statement ok
+drop view "ä";
+
+query I
+select aggregate(r) from "Ä";
+----
+70
+
+statement ok
+create view cafe as select sum(x) as measure r from f;
+
+statement ok
+create view café as select sum(x*4) as measure r from f;
+
+statement ok
+set default_collation='noaccent';
+
+statement ok
+create or replace view CAFE as select sum(x*2) as measure r from f;
+
+query I
+select aggregate(r) from cafe;
+----
+140
+
+query I
+select aggregate(r) from café;
+----
+280
+
+statement ok
+drop view CAFE;
+
+statement ok
+reset default_collation;
+
+query I
+select aggregate(r) from café;
+----
+280
+
+# Repeat source pinning across a definition store reset.
+statement ok
+create view stored_at as select y,sum(x) as measure r,
+    r at(where y in (select y from allowed)) as measure via_table,
+    r at(where y=pick()) as measure via_macro from f;
+
+statement ok
+create view stored_call as select aggregate(r) at(where y=pick()) as rr from stored;
+
+statement ok
+create view stored_functions as select sum(x.scale_x()) as measure a,sum(abs(x)) as measure b from f;
+
+statement ok
+reset yardstick_definition_table;
+
+statement ok
+set schema='aux';
+
+statement ok
+set yardstick_definition_table='temp.main.defs';
+
+query II
+select aggregate(via_table),aggregate(via_macro) from main.stored_at;
+----
+30	30
+
+query I
+select rr from main.stored_call;
+----
+30
+
+query II
+select aggregate(a),aggregate(b) from main.stored_functions;
+----
+140	70
+
+statement ok
+reset yardstick_definition_table;

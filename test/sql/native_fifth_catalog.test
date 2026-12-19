@@ -1,0 +1,195 @@
+# name: test/sql/native_fifth_catalog.test
+# description: Catalog identity and ownership of managed and ordinary views.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table f as select * from (values (1,10),(1,20),(2,40)) t(y,x);
+
+# V01. User macros cannot redirect saved views or the scoped query wrapper.
+statement ok
+create view native_m as select y,sum(x) as measure r from f;
+
+statement ok
+create view native_p as select y,aggregate(r) as rr from native_m group by y;
+
+statement ok
+create macro yardstick(a,b) as table select 123 y,456 rr;
+
+query II rowsort
+select * from native_p;
+----
+1	30
+2	40
+
+statement ok
+create macro yardstick_scoped(q) as table select 123 y,456 r;
+
+query I
+select aggregate(r) from native_m;
+----
+70
+
+statement ok
+drop macro table yardstick;
+
+statement ok
+drop macro table yardstick_scoped;
+
+# V06. Ordinary DDL does not create or write an attached definitions table.
+statement ok
+attach ':memory:' as lake;
+
+statement ok
+set yardstick_definition_table='lake.main.defs';
+
+statement ok
+create view plain as select 1 y;
+
+query I
+select count(*) from duckdb_tables() where database_name='lake' and table_name='defs';
+----
+0
+
+# V07. A temporary input only disqualifies a persistent managed definition.
+statement ok
+create temp table tt as select 4 y;
+
+statement ok
+create view ordinary_temp_input as select * from tt;
+
+query I
+select * from ordinary_temp_input;
+----
+4
+
+statement error
+create view persistent_temp_input as select sum(y) as measure r from tt;
+----
+cannot reference temporary table
+
+statement ok
+create temp macro plus_one(x) as x+1;
+
+statement ok
+create or replace view ordinary_temp_input as select plus_one(y) as y from tt;
+
+query I
+select * from ordinary_temp_input;
+----
+5
+
+statement error
+create view persistent_temp_macro as select sum(temp.main.plus_one(y)) as measure r from f;
+----
+cannot reference temporary macro
+
+query I
+select count(*) from duckdb_tables() where database_name='lake' and table_name='defs';
+----
+0
+
+statement ok
+create view m as select y,sum(x) as measure r from f;
+
+statement ok
+create or replace view plain as select 2 y;
+
+query I
+select * from plain;
+----
+2
+
+# V02. Unqualified ordinary inputs cannot collide with stored definition keys.
+statement ok
+create table __yardstick_definition_0 as select 1 y,999 r;
+
+query I
+select b.r+1 from m a join __yardstick_definition_0 b using(y);
+----
+1000
+1000
+
+query II
+select b.* from m a join __yardstick_definition_0 b using(y);
+----
+1	999
+1	999
+
+# V04. Dimension projections and ordinary counts retain the resolved source.
+statement ok
+create view p as select y from m;
+
+statement ok
+create view counts as select y,count(*) as n from m group by y;
+
+statement ok
+create schema aux;
+
+statement ok
+create table aux.f as select 9 y,999 x;
+
+statement ok
+create view aux.m as select y,sum(x) as measure r from aux.f;
+
+statement ok
+set schema='aux';
+
+query I rowsort
+select * from main.p;
+----
+1
+1
+2
+
+query II rowsort
+select * from main.counts;
+----
+1	2
+2	1
+
+statement ok
+set schema='main';
+
+# V05. Replacement follows the same projected lineage rule as creation.
+statement ok
+create view restricted as select y from m;
+
+statement ok
+create or replace view restricted as select y from m where y=1;
+
+statement error
+create or replace view restricted as select * from m;
+----
+already exists outside
+
+query I
+select count(*) from lake.main.defs where view_name in ('p','counts','restricted');
+----
+0
+
+statement ok
+set schema='aux';
+
+query I
+select * from main.restricted;
+----
+1
+1
+
+# A replacement scan also needs the originating catalog after USE.
+statement ok
+create view lake.main.m as select y,sum(x) as measure r from aux.f;
+
+statement ok
+use lake;
+
+query I rowsort
+select * from memory.main.p;
+----
+1
+1
+2

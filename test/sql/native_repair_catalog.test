@@ -1,0 +1,227 @@
+# name: test/sql/native_repair_catalog.test
+# description: Keep view source identity and bind inherited formulas in dependency order.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE facts AS SELECT * FROM (VALUES (1,10),(1,20),(2,40)) f(y,amount);
+
+statement ok
+CREATE VIEW metrics AS SELECT y, SUM(amount) AS MEASURE revenue FROM facts;
+
+# R01. Unrelated views retain DuckDB's normal TEMP precedence for every projection.
+statement ok
+CREATE VIEW persistent AS SELECT 1 AS z;
+
+statement ok
+CREATE TEMP VIEW persistent AS SELECT 2 AS z;
+
+query I
+SELECT * FROM main.persistent;
+----
+2
+
+query I
+SELECT z*3 FROM main.persistent;
+----
+6
+
+query II
+SELECT z, z+z+z FROM main.persistent;
+----
+2	6
+
+statement ok
+DROP VIEW main.persistent;
+
+query I
+SELECT * FROM persistent;
+----
+1
+
+# R02. Rebinding either kind of projection must use its original schema.
+statement ok
+CREATE VIEW projected AS SELECT y, revenue AS d FROM metrics;
+
+statement ok
+CREATE VIEW inline_v AS SELECT y,r FROM (SELECT y,SUM(amount) AS MEASURE r FROM facts) t;
+
+statement ok
+CREATE SCHEMA aux;
+
+statement ok
+CREATE TABLE aux.facts AS SELECT 1 AS y, 99 AS amount;
+
+statement ok
+CREATE VIEW aux.metrics AS SELECT y,SUM(amount) AS MEASURE revenue FROM aux.facts;
+
+statement ok
+SET schema='aux';
+
+query II rowsort
+SELECT * FROM main.projected;
+----
+1	30
+2	40
+
+query II rowsort
+SELECT * FROM main.inline_v;
+----
+1	30
+2	40
+
+query I
+SELECT AGGREGATE(d) FROM main.projected;
+----
+70
+
+statement ok
+SET schema='main';
+
+# Explicit main on a measure must also survive a TEMP shadow during CREATE.
+statement ok
+CREATE TEMP VIEW metrics(y,revenue) AS SELECT y,SUM(amount*10) AS MEASURE revenue FROM facts;
+
+statement ok
+CREATE VIEW pinned AS SELECT y,revenue AS d FROM main.metrics;
+
+query II rowsort
+SELECT * FROM pinned;
+----
+1	30
+2	40
+
+statement ok
+DROP VIEW metrics;
+
+# R03. Re-evaluate the input formula and retained rows, also on EXECUTE.
+statement ok
+CREATE VIEW doubled AS SELECT y,revenue*2 AS MEASURE d FROM metrics;
+
+statement ok
+PREPARE totals AS SELECT * FROM doubled ORDER BY y;
+
+query II
+EXECUTE totals;
+----
+1	60
+2	80
+
+statement ok
+CREATE OR REPLACE VIEW metrics AS SELECT y,SUM(amount*10) AS MEASURE revenue FROM facts;
+
+query II
+EXECUTE totals;
+----
+1	600
+2	800
+
+statement ok
+CREATE OR REPLACE VIEW metrics AS SELECT y,SUM(amount) AS MEASURE revenue FROM facts WHERE amount<>10;
+
+query II rowsort
+SELECT * FROM doubled;
+----
+1	40
+2	80
+
+# Rebinding a renamed declaration must not overwrite its old name.
+statement ok
+ALTER VIEW doubled RENAME TO moved;
+
+statement ok
+CREATE VIEW doubled AS SELECT y,revenue*7 AS MEASURE d FROM metrics;
+
+query II
+SELECT AGGREGATE(a.d),AGGREGATE(b.d) FROM doubled a JOIN moved b USING(y);
+----
+420	120
+
+# R04. Recreating a stored dependency puts its row after its consumer.
+statement ok
+SET yardstick_definition_table='temp.main.defs';
+
+statement ok
+CREATE VIEW stored AS SELECT y,SUM(amount) AS MEASURE revenue FROM facts;
+
+statement ok
+CREATE VIEW stored_double AS SELECT y,revenue*2 AS MEASURE d FROM stored;
+
+statement ok
+DROP VIEW stored;
+
+statement ok
+CREATE VIEW stored AS SELECT y,SUM(amount*10) AS MEASURE revenue FROM facts;
+
+query II rowsort
+SELECT * FROM stored_double;
+----
+1	600
+2	800
+
+statement error
+CREATE OR REPLACE VIEW stored AS SELECT y,d AS MEASURE revenue FROM stored_double;
+----
+Cyclic Yardstick view dependency
+
+query II
+SELECT * FROM stored_double WHERE y=2;
+----
+2	800
+
+# R05. CTAS consumes inline measures. Views keep their declarations for later bindings.
+statement ok
+CREATE TABLE copied AS SELECT y,SUM(amount) AS MEASURE r FROM facts;
+
+query II rowsort
+SELECT * FROM copied;
+----
+1	30
+2	40
+
+statement ok
+CREATE VIEW stored_inline AS SELECT y,r FROM (SELECT y,SUM(amount) AS MEASURE r FROM facts) t;
+
+statement ok
+CREATE VIEW stored_consumed AS SELECT y,AGGREGATE(r) AS rr FROM (SELECT y,SUM(amount) AS MEASURE r FROM facts) t;
+
+statement ok
+CREATE VIEW stored_union AS
+SELECT y,SUM(amount) AS MEASURE r FROM facts WHERE y=1
+UNION ALL
+SELECT y,SUM(amount) AS MEASURE r FROM facts WHERE y=2;
+
+query I
+SELECT count(*) FROM defs WHERE view_name IN ('stored_inline','stored_union');
+----
+2
+
+statement ok
+RESET yardstick_definition_table;
+
+statement ok
+SET yardstick_definition_table='temp.main.defs';
+
+query II rowsort
+SELECT * FROM stored_inline;
+----
+1	30
+2	40
+
+query II rowsort
+SELECT * FROM stored_consumed;
+----
+1	30
+2	40
+
+query II rowsort
+SELECT y,AGGREGATE(r) FROM stored_union GROUP BY y;
+----
+1	30
+2	40
+
+statement ok
+RESET yardstick_definition_table;

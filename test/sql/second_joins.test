@@ -1,0 +1,127 @@
+# name: test/sql/second_joins.test
+# description: Joined visibility follows source bindings and preserves merged grouping keys.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+CREATE TABLE join_facts AS SELECT * FROM (VALUES (1,10),(1,20),(2,40),(3,80),(NULL,160)) t(y,x);
+
+statement ok
+CREATE VIEW join_metrics AS SELECT y,sum(x) AS MEASURE m,count(*) AS MEASURE n FROM join_facts;
+
+statement ok
+CREATE TABLE join_keys AS SELECT * FROM (VALUES (1,'a'),(1,'a'),(2,'b'),(4,'c')) d(y,z);
+
+# S18. The defining qualifier s is local to the view.
+statement ok
+CREATE VIEW join_renamed AS SELECT s.y AS k,sum(x) AS MEASURE m FROM join_facts s;
+
+query II
+SELECT count(*),AGGREGATE(b.m) FROM join_renamed b JOIN join_keys s ON b.k=s.y;
+----
+5	70
+
+query II
+SELECT count(*),AGGREGATE(b.m) FROM join_renamed b JOIN join_keys d ON b.k=d.y;
+----
+5	70
+
+query III rowsort
+SELECT b.k,count(*),AGGREGATE(b.m) FROM join_renamed b JOIN join_keys s ON b.k=s.y GROUP BY b.k;
+----
+1	4	30
+2	1	40
+
+# S19. Spelling a schema on either side preserves the aliases' separate roles.
+query IIII rowsort
+SELECT a.y,count(*),AGGREGATE(b.m),AGGREGATE(b.n)
+FROM main.join_metrics a JOIN join_metrics b ON a.y=b.y+1 GROUP BY a.y;
+----
+2	2	30	2
+3	1	40	1
+
+query III rowsort
+SELECT a.y,count(*),AGGREGATE(b.m)
+FROM join_metrics a JOIN main.join_metrics b ON a.y=b.y+1 GROUP BY a.y;
+----
+2	2	30
+3	1	40
+
+# S20. Renaming a key in the join predicate preserves the same partitions.
+query III rowsort
+SELECT d.y,count(*),AGGREGATE(v.m)
+FROM join_metrics v JOIN join_keys d ON v.y=d.y+1 GROUP BY d.y;
+----
+1	2	40
+2	1	80
+
+query III rowsort
+SELECT d.z,count(*),AGGREGATE(v.m)
+FROM join_metrics v JOIN (SELECT y AS z FROM join_keys) d ON v.y=d.z+1 GROUP BY d.z;
+----
+1	2	40
+2	1	80
+
+# A non-key column in the joined table does not partition the measure.
+query TII rowsort
+SELECT d.z,count(*),AGGREGATE(v.m)
+FROM join_metrics v JOIN join_keys d ON v.y=d.y+1 GROUP BY d.z;
+----
+a	2	120
+b	1	120
+
+# S22. Both the source and the opposite side can use the recomputation alias.
+query II
+SELECT count(*),AGGREGATE(v.m) FROM join_metrics v JOIN join_keys _inner ON v.y=_inner.y;
+----
+5	70
+
+query II rowsort
+SELECT _inner.y,AGGREGATE(v.m) FROM join_metrics v JOIN join_keys _inner
+ON v.y=_inner.y+1 GROUP BY _inner.y;
+----
+1	40
+2	80
+
+query II rowsort
+SELECT _inner.y,AGGREGATE(_inner.m) FROM join_metrics _inner JOIN join_keys d
+ON _inner.y=d.y+1 GROUP BY _inner.y;
+----
+2	40
+3	80
+
+# S24. The hidden side of a SEMI or ANTI join cannot own a result column.
+query II
+SELECT count(*),AGGREGATE(m) FROM join_metrics a SEMI JOIN join_metrics b ON a.y=b.y+1;
+----
+2	120
+
+query II
+SELECT count(*),AGGREGATE(m) FROM (join_metrics a ANTI JOIN join_metrics b ON a.y=b.y+1);
+----
+3	190
+
+# S25. USING groups on the preserved or coalesced output key.
+query III rowsort
+SELECT y,count(*),AGGREGATE(v.m) FROM join_keys d JOIN join_metrics v USING(y) GROUP BY y;
+----
+1	4	30
+2	1	40
+
+query III rowsort
+SELECT y,count(*),AGGREGATE(v.m) FROM join_metrics v RIGHT JOIN join_keys d USING(y) GROUP BY y;
+----
+1	4	30
+2	1	40
+4	1	NULL
+
+query IIII rowsort
+SELECT y,count(*),AGGREGATE(v.m),AGGREGATE(v.n)
+FROM join_keys d FULL JOIN join_metrics v USING(y) GROUP BY y;
+----
+1	4	30	2
+2	1	40	1
+3	1	80	1
+4	1	NULL	0
+NULL	1	160	1

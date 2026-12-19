@@ -1,0 +1,96 @@
+# name: test/sql/measure_join_visibility.test
+# description: VISIBLE and AGGREGATE count surviving rows of the defining relation once.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+CREATE TABLE visible_sales (i INTEGER, amount INTEGER);
+
+statement ok
+INSERT INTO visible_sales VALUES (1,10), (1,20), (2,25), (3,50), (NULL,200);
+
+statement ok
+CREATE VIEW visible_sales_v AS
+SELECT i, SUM(amount) AS MEASURE total, COUNT(*) AS MEASURE n FROM visible_sales;
+
+statement ok
+CREATE TABLE visible_keys (j INTEGER);
+
+statement ok
+INSERT INTO visible_keys VALUES (1), (1), (4);
+
+# Two source rows have the same dimension. Both count once even though they
+# each appear twice in the joined result. ALL and bare references retain 305.
+query IIIIII
+SELECT COUNT(*), AGGREGATE(n), AGGREGATE(total), total AT (VISIBLE),
+       AGGREGATE(total) AT (ALL), total
+FROM visible_sales_v s JOIN visible_keys k ON s.i=k.j;
+----
+4	2	30	30	305	305
+
+# An unmatched key on the preserved side contributes a null-extended row.
+# It cannot make the real source row with i=NULL visible.
+query II
+SELECT AGGREGATE(s.n), AGGREGATE(s.total)
+FROM visible_keys k LEFT JOIN visible_sales_v s ON s.i=k.j;
+----
+2	30
+
+query II
+SELECT AGGREGATE(s.n), AGGREGATE(s.total)
+FROM visible_sales_v s RIGHT JOIN visible_keys k ON s.i=k.j;
+----
+2	30
+
+query II
+SELECT AGGREGATE(s.n), AGGREGATE(s.total)
+FROM visible_sales_v s FULL JOIN visible_keys k ON s.i=k.j WHERE k.j IS NULL;
+----
+3	275
+
+# Which alias supplies the measure matters independently of join order.
+query II
+SELECT AGGREGATE(a.total), AGGREGATE(b.total)
+FROM visible_sales_v a JOIN visible_sales_v b ON a.i=b.i+1;
+----
+75	55
+
+# Grouping by a.i must not add a second join condition a.i=b.i.
+query IIII rowsort
+SELECT a.i, AGGREGATE(a.total), AGGREGATE(b.total), b.total AT (VISIBLE)
+FROM visible_sales_v a JOIN visible_sales_v b ON a.i=b.i+1
+GROUP BY a.i;
+----
+2	25	30	30
+3	50	25	25
+
+query I
+SELECT AGGREGATE(total) FROM visible_sales_v SEMI JOIN visible_keys ON i=j;
+----
+30
+
+query I
+SELECT AGGREGATE(total) FROM visible_sales_v ANTI JOIN visible_keys ON i=j;
+----
+275
+
+query I
+SELECT AGGREGATE(total) FROM (visible_keys k JOIN visible_sales_v s ON s.i=k.j);
+----
+30
+
+query I
+SELECT AGGREGATE(total) FROM visible_keys k, visible_sales_v s WHERE s.i=k.j;
+----
+30
+
+statement ok
+CREATE VIEW visible_renamed_v AS
+SELECT i AS "Sales key", SUM(amount) AS MEASURE renamed_total FROM visible_sales;
+
+query I
+SELECT AGGREGATE(renamed_total)
+FROM visible_renamed_v s JOIN visible_keys k ON s."Sales key"=k.j;
+----
+30

@@ -1,0 +1,45 @@
+# name: test/sql/derived_measure_context.test
+# description: Context-shifting sibling declarations survive catalog and definition-table reads.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+CREATE TABLE context_sales(y INTEGER, x INTEGER, expense INTEGER);
+
+statement ok
+INSERT INTO context_sales VALUES (2023,10,3), (2023,20,5), (2024,50,12);
+
+statement ok
+CREATE VIEW context_view AS
+SELECT y, SUM(x) AS MEASURE revenue, SUM(expense) AS MEASURE cost,
+       revenue - cost AS MEASURE profit,
+       ROUND(profit / revenue, 3) AS MEASURE margin,
+       revenue AT (SET y = CURRENT y - 1) AS MEASURE prior,
+       revenue / revenue AT (ALL) AS MEASURE share
+FROM context_sales;
+
+query IRRR rowsort
+SELECT y, AGGREGATE(margin), AGGREGATE(prior), AGGREGATE(share) FROM context_view;
+----
+2023	0.733	NULL	0.375
+2024	0.76	30	0.625
+
+statement ok
+SET yardstick_definition_table = 'temp.main.context_definitions';
+
+statement ok
+CREATE VIEW stored_context_view AS
+SELECT y, SUM(x) AS MEASURE revenue,
+       revenue AT (SET y = CURRENT y - 1) AS MEASURE prior,
+       revenue / revenue AT (ALL) AS MEASURE share
+FROM context_sales;
+
+# Read the original declaration back from the store, including its AT clauses.
+query IRR
+SELECT y, AGGREGATE(prior), AGGREGATE(share) FROM stored_context_view WHERE y = 2024;
+----
+2024	30	0.625
+
+statement ok
+RESET yardstick_definition_table;

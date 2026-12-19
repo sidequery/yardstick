@@ -8,6 +8,17 @@
 
 namespace duckdb {
 class BaseTableRef;
+#if YARDSTICK_GRAMMAR_EXTENSION
+string NormalizeNativeMeasureShorthand(const string &sql);
+string ExpandStaticQuerySources(const string &sql, bool preflight = false);
+void RetainSemanticMacro(BoundStatement &bound, SQLStatement &original, const string &sql);
+string LowerNativeMeasureStatement(const string &sql, bool *inline_measures = nullptr);
+unique_ptr<QueryNode> PlainMeasureInput(const BaseTableRef &ref, vector<Identifier> &aliases);
+#else
+void ImportLegacyMeasureSources(const string &sql);
+bool LegacyMeasureQualifierMatches(const BaseTableRef &ref, const vector<string> &names);
+ClientContext *LegacyYardstickBindingContext();
+#endif
 class Binder;
 class ClientContext;
 class TableRef;
@@ -39,20 +50,24 @@ public:
 bool RouteYardstickDefinitionStatements(const string &query, const ParserOptions &options);
 bool YardstickDefinitionParsingBypassed();
 bool YardstickDefinitionStoreConfigured(const ClientContext &context);
+bool NeedsYardstickBinding(ClientContext &context, SQLStatement &statement, bool saved_macro = false);
 bool NeedsYardstickBinding(ClientContext &context, const string &sql, const ParserOptions &options);
 unique_ptr<TableRef> YardstickDefinitionQueryRef(ClientContext &context, const string &sql,
-                                                const ParserOptions &options, ParserExtensionInfo *parser_info);
+                                                const ParserOptions &options, ParserExtensionInfo *parser_info,
+                                                bool report_warnings = true);
 void HandleAggregateWarnings(ClientContext &context, const string &warnings);
 
 struct YardstickDefinitionParseData : ParserExtensionParseData {
     string sql;
     ParserOptions options;
-    bool initialize;
+    // Only the original PREPARE bind lacks parameter values. DuckDB saves
+    // a Copy() of the statement for EXECUTE, which must bind normally.
+    bool initial_parameter_bind = false;
 
-    YardstickDefinitionParseData(string sql, ParserOptions options, bool initialize = false)
-        : sql(std::move(sql)), options(std::move(options)), initialize(initialize) {}
+    YardstickDefinitionParseData(string sql, ParserOptions options)
+        : sql(std::move(sql)), options(std::move(options)) {}
     unique_ptr<ParserExtensionParseData> Copy() const override {
-        return make_uniq_base<ParserExtensionParseData, YardstickDefinitionParseData>(sql, options, initialize);
+        return make_uniq_base<ParserExtensionParseData, YardstickDefinitionParseData>(sql, options);
     }
     string ToString() const override { return sql; }
 };
@@ -83,7 +98,8 @@ private:
     bool active;
 };
 bool HasCatalogReference(const string &sql);
-void AttachMeasureDefinition(BoundStatement &bound, const string &name);
+void AttachMeasureDefinition(BoundStatement &bound, const string &name, const string &projection = "",
+                             const string &declaration = "");
 
 void QualifyPermanentViewReferences(ClientContext &context, SQLStatement &statement);
 } // namespace duckdb

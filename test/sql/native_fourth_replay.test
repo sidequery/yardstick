@@ -1,0 +1,131 @@
+# name: test/sql/native_fourth_replay.test
+# description: Resolve literal SQL inputs and inspect macro call arguments before replay.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table f as select * from (values (1,10),(1,20),(2,40)) t(y,x);
+
+statement ok
+create view m as select y,sum(x) as measure r from f;
+
+# F10. Nested SQL must be checked before even a layout probe can fold nextval.
+statement ok
+create sequence s;
+
+statement error
+select aggregate(r) from m join query('select * from range(1,nextval(''s'')+1)') d(k) on m.y=d.k;
+----
+volatile or unproven table function argument
+
+query I
+select nextval('s');
+----
+1
+
+statement ok
+create view unsafe_view as select * from range(1,nextval('s')+1) d(k);
+
+query I
+select currval('s');
+----
+2
+
+statement error
+select aggregate(r) from m join query_table('unsafe_view') d on m.y=d.k;
+----
+volatile or unproven table function argument
+
+statement error
+select aggregate(r) from m join query('select * from query_table(''unsafe_view'')') d on m.y=d.k;
+----
+volatile or unproven table function argument
+
+statement error
+select aggregate(r) from m join query('select * from ' || 'unsafe_view') d on m.y=d.k;
+----
+requires literal inputs
+
+query I
+select nextval('s');
+----
+3
+
+# F11. Preserve the explicit aliases and expose measure lineage through a real SELECT.
+query I
+select aggregate(r) from m join query_table('f') d on m.y=d.y;
+----
+70
+
+query I
+select aggregate(r) from m join query('select y from f') d on m.y=d.y;
+----
+70
+
+query II rowsort
+select y,r from query_table('m');
+----
+1	30
+2	40
+
+query II rowsort
+select d.k,d.rev from query('select * from query_table(''main.m'');') d(k,rev);
+----
+1	30
+2	40
+
+query I
+select aggregate(r) from m join query_table(['f','f'],true) d on m.y=d.y;
+----
+70
+
+query II rowsort
+select * from query('select y,aggregate(r) at(all) from m group by y');
+----
+1	70
+2	70
+
+statement error
+select y,r from query_table(concat('m',''));
+----
+requires literal inputs
+
+statement error
+prepare opaque_query as select y,r from query_table(?);
+----
+requires literal inputs
+
+# F12. Check each call after substituting arguments, including nested and named calls.
+statement ok
+create macro unsafe(e) as (select count(*) from range(e));
+
+statement error
+select count(*),aggregate(r) from m cross join (values(1)) d(y) where unsafe(nextval('s'))=2;
+----
+volatile or unproven table function argument
+
+statement error
+select count(*),aggregate(r) from m cross join (values(1)) d(y) where unsafe(2)=2 and unsafe(e:=nextval('s'))=2;
+----
+volatile or unproven table function argument
+
+statement ok
+create macro outer_unsafe(e) as unsafe(e+1);
+
+statement error
+select count(*),aggregate(r) from m cross join (values(1)) d(y) where outer_unsafe(nextval('s'))=2;
+----
+volatile or unproven table function argument
+
+query I
+select nextval('s');
+----
+4
+
+query II
+select count(*),aggregate(r) from m cross join (values(1)) d(y) where unsafe(1+1)=2;
+----
+3	70

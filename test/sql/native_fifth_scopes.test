@@ -1,0 +1,198 @@
+# name: test/sql/native_fifth_scopes.test
+# description: Grouping dimensions, correlated ownership and query-side alias binding
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table t(y int,r varchar,a int);
+
+statement ok
+insert into t values (1,'N',10),(1,'N',20),(1,'S',7),(2,'N',50);
+
+statement ok
+create view v as select y,r,sum(a) as measure m,count(*) as measure n from t;
+
+# V24. Row-independent scalar expressions are evaluated per output group.
+statement ok
+create sequence s;
+
+query II
+select nextval('s') as k,aggregate(m) from v;
+----
+1	87
+
+query I
+select nextval('s');
+----
+2
+
+query II
+select 2+3 as k,aggregate(m) from v where y=0;
+----
+5	NULL
+
+query II
+select nextval('s')*0 as k,aggregate(m) as z from v group by y order by k+z desc limit 1;
+----
+0	50
+
+query I
+select nextval('s');
+----
+5
+
+# V50. A child alias cannot capture generated references to the owning row.
+query III
+select y,(select m from (select 1 y) o),(select aggregate(m) from (select 1 y) o) from v o order by y;
+----
+1	37	37
+2	50	50
+
+query I
+select y from v where exists(select 1 from (select 1 y,'N' r) v where m>40);
+----
+2
+
+query II
+select o.y,(select m+o.y from (select 1 y) o) from v o order by o.y;
+----
+1	38
+2	51
+
+query III
+select o.* exclude(r,n),(select m from (select 1 y) o) from (select * from v) o order by o.y;
+----
+1	37	37
+2	50	50
+
+query II rowsort
+select "(o.y + 1)", "(o.m + 1)" from
+    (select o.y+1,o.m+1,(select m from (select 1 y) o) from v o);
+----
+2	38
+3	51
+
+# V51. Preserve aliases across isolated macro probes.
+statement ok
+create macro addone(x) as x+1;
+
+query III
+select y,m+1 as z,addone(z) from v order by y;
+----
+1	38	39
+2	51	52
+
+query II
+select y,m+1 as z from v order by addone(z) desc;
+----
+2	51
+1	38
+
+query ITI
+select y,[m,n] as z,list_sum(z) from v order by y;
+----
+1	[37, 3]	40
+2	[50, 1]	51
+
+# V52. Grouped inputs win in expressions irrespective of a lambda boundary.
+query II
+select m as y,y as yr from v group by y having list_contains(list_transform([1],lambda x:y+x),2);
+----
+37	1
+
+query II
+select n as y,y as yr from v group by y order by list_transform([1],lambda x:y+x) desc;
+----
+1	2
+3	1
+
+statement ok
+create sequence once_only;
+
+query II
+select m+nextval('once_only')*0 as y,y as yr from v group by y order by list_transform([1],lambda x:y+x) desc;
+----
+50	2
+37	1
+
+query I
+select nextval('once_only');
+----
+3
+
+statement error
+select m as y,y as yr from v group by y having (select y)=1;
+----
+Having clause cannot reference alias
+
+# V53. Resolve child columns through nested SELECTs in FILTER and SET.
+query III
+select y,(select aggregate(v.m) filter(where (select y)=1) from (select 1 y) d),
+         (select v.m at(set y=(select y)) from (select 1 y) d) from v order by y;
+----
+1	37	37
+2	50	37
+
+query III
+select y,(select aggregate(v.m) filter(where exists(select 1 where y=1)) from (select 2 y) d),
+         (select aggregate(v.m) filter(where (select y from (select 1 y) e)=1) from (select 2 y) d)
+from v order by y;
+----
+1	NULL	37
+2	NULL	50
+
+# V54. Both list arguments and lambda bodies may reference measures.
+query ITT
+select y,list_transform([m],lambda x:x+n),
+         list_transform([aggregate(m)],lambda x:x+aggregate(n)) from v order by y;
+----
+1	[40]	[40]
+2	[51]	[51]
+
+statement error
+select y,list_transform([1],lambda x:x+(select v.m)) from v;
+----
+Subqueries in lambda expressions are not supported
+
+# V55. A local scalar can accompany an outer measure under a shared context.
+query III
+select y,(select (v.m+d.x) at(all) from (select 10 x) d),
+         (select aggregate(v.m+d.x) from (select 10 x) d) from v order by y;
+----
+1	97	47
+2	97	60
+
+query II
+select y,(select aggregate(v.m+n) from (select 10 n) d) from v order by y;
+----
+1	47
+2	60
+
+# V56. Scalar aliases in FILTER refer to earlier SELECT expressions.
+query II
+select y+1 as k,aggregate(m) filter(where k=2) from v order by k;
+----
+2	37
+3	NULL
+
+query III
+select y+1 as k,k+1 as kk,aggregate(m) filter(where kk=3) from v order by k;
+----
+2	3	37
+3	4	NULL
+
+query III
+select y+1 as k,aggregate(m) filter(where exists(select 1 where k=2)),
+                aggregate(m) filter(where exists(select 1 from (select 2 k) d where k=2))
+from v order by k;
+----
+2	37	37
+3	NULL	50
+
+statement error
+select max(y) as k,aggregate(m) filter(where k=2) from v;
+----
+AGGREGATE decorations require a non-volatile scalar SELECT alias

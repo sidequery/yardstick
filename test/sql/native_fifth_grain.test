@@ -1,0 +1,247 @@
+# name: test/sql/native_fifth_grain.test
+# description: Preserve the defining SELECT's row grain, hidden sort keys and name resolution.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table fifth_t as select * from (values (1,1,10),(1,2,20),(2,1,40)) f(y,d,x);
+
+statement ok
+create view fifth_v as select y,d,sum(x) as measure m from fifth_t;
+
+# V29. A subquery in the projection attaches above UNNEST or grouping.
+statement ok
+create view fifth_grouped as
+select unnest([1,2]) u,(select 1) q,sum(x) as measure m from fifth_t group by u;
+
+query II
+select count(*),aggregate(m) from fifth_grouped;
+----
+2	70
+
+query I
+select distinct aggregate(m) over() from fifth_grouped;
+----
+70
+
+statement ok
+create macro fifth_dup(k) as unnest([k,k+1]);
+
+statement ok
+create view fifth_expanded as
+select y,fifth_dup(d) z,(select 1) q,sum(x) as measure m from fifth_t;
+
+query II
+select count(*),aggregate(m) from fifth_expanded;
+----
+6	70
+
+query II
+select distinct aggregate(m) over(),aggregate(m) over() at(all) from fifth_expanded;
+----
+70	70
+
+query II
+with a as (select y,fifth_dup(d) z,(select 1) q,m from fifth_v)
+select count(*),aggregate(m) from a;
+----
+6	70
+
+query I
+with a as (select y,fifth_dup(d) z,(select 1) q,m from fifth_v)
+select distinct aggregate(m) over() from a;
+----
+70
+
+statement ok
+create macro fifth_max(k) as max(k);
+
+statement ok
+create view fifth_global as
+select fifth_max(y) k,(select 1) q,sum(x) as measure m from fifth_t limit 1;
+
+query II
+select count(*),aggregate(m) from fifth_global;
+----
+1	70
+
+query II
+select k,aggregate(m) over() from fifth_global;
+----
+2	70
+
+statement ok
+create view fifth_mark as select fifth_dup(y) z,d in (select d from fifth_t) ok,sum(x) as measure m from fifth_t;
+
+query II
+select count(*),aggregate(m) from fifth_mark;
+----
+6	70
+
+statement ok
+create view fifth_exists as
+select fifth_dup(y) z,exists(select 1) ok,sum(x) as measure m from fifth_t;
+
+query II
+select count(*),aggregate(m) from fifth_exists;
+----
+6	70
+
+# The aggregate inside the subquery does not group the enclosing rows.
+statement ok
+create view fifth_local as select y,(select max(d) from fifth_t) q,sum(x) as measure m from fifth_t;
+
+query II
+select count(*),aggregate(m) from fifth_local;
+----
+3	70
+
+# V30. y prefers the output alias only at the root. Its x is the input x.
+statement ok
+create view fifth_swap as
+select -x as y,-d as x,sum(x) as measure m from fifth_t order by y,fifth_t.x asc limit 1;
+
+query III
+select y,x,aggregate(m) over() from fifth_swap;
+----
+-40	-1	40
+
+query IIII
+with a as (select y,x,m from fifth_swap)
+select y,x,aggregate(m),aggregate(m) at(all) from a group by y,x;
+----
+-40	-1	40	40
+
+statement ok
+create view fifth_swap_distinct as
+select distinct on(y) -x as y,-d as x,sum(x) as measure m from fifth_t order by fifth_t.x asc;
+
+query III
+select y,x,aggregate(m) over() from fifth_swap_distinct order by y;
+----
+-40	-1	70
+-20	-2	70
+-10	-1	70
+
+# V31. FROM-first and SELECT-first definitions have the same boundary.
+statement ok
+create view fifth_from as from fifth_t select y,sum(x) as measure m order by x limit 1;
+
+query III
+select count(*),aggregate(m),aggregate(m) at(all) from fifth_from;
+----
+1	10	10
+
+query II
+select y,aggregate(m) over() from fifth_from;
+----
+1	10
+
+query III
+with a as (select y,m from fifth_from)
+select count(*),aggregate(m),aggregate(m) at(all) from a;
+----
+1	10	10
+
+statement ok
+create view fifth_roll as from fifth_t select y,sum(x) as measure m group by rollup(y);
+
+query II
+select count(*),aggregate(m) from fifth_roll;
+----
+3	70
+
+# V32. The implicit singleton precedes filters, expansion and grouping.
+statement ok
+create view fifth_blank as select max(1) k,count(*) as measure n,sum(2) as measure m where false;
+
+query III
+select count(*),aggregate(n),aggregate(m) from fifth_blank;
+----
+1	0	NULL
+
+query III
+select k,aggregate(n) over(),aggregate(m) over() from fifth_blank;
+----
+NULL	0	NULL
+
+statement ok
+create view fifth_one as select row_number() over() rn,count(*) as measure n;
+
+query II
+select rn,aggregate(n) from fifth_one group by rn;
+----
+1	1
+
+statement ok
+create view fifth_values as select unnest([1,2]) y,count(*) as measure n,sum(8) as measure m;
+
+query III
+select count(*),aggregate(n),aggregate(m) from fifth_values;
+----
+2	1	8
+
+query III
+select y,aggregate(n),aggregate(m) from fifth_values group by y order by y;
+----
+1	1	8
+2	1	8
+
+query III
+with a as (select y,n,m from fifth_values)
+select count(*),aggregate(n),aggregate(m) from a;
+----
+2	1	8
+
+# V33. Projected order keys share the fact ID's private namespace.
+statement ok
+create table fifth_hidden as select 0 as __yardstick_fact_id_key_0,* from fifth_t;
+
+statement ok
+create view fifth_ordered as select y,d,first(x) as measure fx from fifth_hidden group by rollup(y,d);
+
+query I
+select aggregate(fx order by y desc,d desc) from fifth_ordered;
+----
+40
+
+query I
+select distinct aggregate(fx order by y desc,d desc) over() from fifth_ordered;
+----
+40
+
+statement ok
+create view fifth_ordered_expand as
+select y,d,unnest([1,3-d]) u,first(x) as measure fx from fifth_hidden;
+
+query I
+select aggregate(fx order by u desc,d desc,y desc) from fifth_ordered_expand;
+----
+40
+
+# V34. Nested literals in a hidden ordering expression form a single key.
+statement ok
+create view fifth_struct as
+select distinct y,sum(x) as measure m from fifth_t order by {'a':y,'b':d} desc limit 1;
+
+query III
+select y,aggregate(m),aggregate(m) at(all) from fifth_struct group by y;
+----
+2	40	40
+
+query II
+select y,aggregate(m) over() from fifth_struct;
+----
+2	40
+
+statement ok
+create view fifth_lists as
+select distinct y,sum(x) as measure m from fifth_t order by [[y],[d]] desc limit 1;
+
+query III
+select y,aggregate(m),aggregate(m) at(all) from fifth_lists group by y;
+----
+2	40	40

@@ -129,6 +129,17 @@ SELECT year, revenue FROM query_scope_ten;
 2024	50.0
 2024	500.0
 
+# Nesting the set must not turn the branches into placeholder projections.
+query IR rowsort
+SELECT * FROM (
+    SELECT year, revenue FROM query_scope_v WHERE year = 2023
+    UNION ALL
+    SELECT year, revenue FROM query_scope_ten WHERE year = 2024
+) combined;
+----
+2023	30.0
+2024	500.0
+
 # An enclosing CTE stays visible inside extracted nested query bodies.
 query I
 WITH query_scope_v AS (SELECT 17 AS revenue)

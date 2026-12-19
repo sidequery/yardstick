@@ -1,0 +1,69 @@
+# name: test/sql/native_second_evaluation.test
+# description: Measure decorations survive row predicates and independent shifts.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table eval_t as select * from (values (1,'N',10),(1,'S',20),(2,'N',40),(2,'S',80)) f(y,r,x);
+
+statement ok
+create view eval_v as select y,r,sum(x) as measure m,count(r) as measure n,first(x) as measure first_x,
+    m at(set y=current y-1) as measure prior, m+prior as measure pair,
+    m+2*prior as measure weighted from eval_t;
+
+# S26. FILTER, DISTINCT and argument order must apply in WHERE as in SELECT.
+query I
+select count(*) from eval_v where aggregate(m) filter(where false) at(all)>0;
+----
+0
+
+query I
+select count(*) from eval_v where aggregate(m) filter(where false)>0;
+----
+0
+
+query I
+select count(*) from eval_v where aggregate(distinct n) at(all)=2;
+----
+4
+
+query I
+select count(*) from eval_v where aggregate(first_x order by y desc,r desc) at(all)=80;
+----
+4
+
+# S46. State fields retain each leaf's context. Arithmetic runs on finalization.
+query IIII rowsort
+select y,yardstick_finalize(s),yardstick_finalize(w),yardstick_finalize(p)
+from (select y,aggregate(pair) export_state as s,aggregate(weighted) export_state as w,
+      aggregate(prior) export_state as p from eval_v group by y);
+----
+1	NULL	NULL	NULL
+2	150	180	30
+
+query III rowsort
+select y,yardstick_finalize(aggregate(m) export_state) as direct,
+       yardstick_finalize(aggregate(weighted) export_state) as composed
+from eval_v group by y;
+----
+1	30	NULL
+2	120	180
+
+query III rowsort
+select y,aggregate(weighted) filter(where r='N'),
+       yardstick_finalize(aggregate(weighted) filter(where r='N') export_state)
+from eval_v group by rollup(y);
+----
+1	NULL	NULL
+2	60	60
+NULL	NULL	NULL
+
+query I
+with shards as (select r,aggregate(weighted) at(set y=2) as direct,
+    aggregate(weighted) export_state at(set y=2) as s from eval_v group by r)
+select yardstick_finalize(yardstick_combine(a.s,b.s)) from shards a,shards b where a.r='N' and b.r='S';
+----
+180

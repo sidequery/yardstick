@@ -1,0 +1,73 @@
+# name: test/sql/native_second_current.test
+# description: Window parity and volatile choices in ordered SET IN contexts.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE current_native_facts AS SELECT * FROM
+    (VALUES (1,'N',10),(1,'S',20),(2,'N',40),(2,'S',80)) f(y,r,x);
+
+statement ok
+CREATE VIEW current_native_metrics AS
+SELECT y,r,SUM(x) AS MEASURE native_total FROM current_native_facts;
+
+# S41. Window and scalar forms see the same singleton choices.
+query II
+SELECT AGGREGATE(native_total) OVER () AT (SET y IN (1,1+0) SET y=CURRENT y+1),
+       AGGREGATE(native_total) OVER () AT (SET y IN (2::int,NULL) SET y=CURRENT y-1)
+FROM current_native_metrics;
+----
+120	30
+120	30
+120	30
+120	30
+
+statement ok
+CREATE SEQUENCE current_choices_seq;
+
+statement ok
+PRAGMA disable_optimizer;
+
+# Referencing CURRENT twice must still evaluate the list only once.
+query I
+SELECT AGGREGATE(native_total) AT (
+    SET y IN (nextval('current_choices_seq'),1) SET y=CURRENT y+CURRENT y)
+FROM current_native_metrics;
+----
+120
+
+query I
+SELECT currval('current_choices_seq');
+----
+1
+
+# Membership filtering and CURRENT share the same computed choices.
+query I
+SELECT AGGREGATE(native_total) AT (
+    SET y IN (nextval('current_choices_seq'),2) SET r=if(CURRENT y=2,'N','S'))
+FROM current_native_metrics;
+----
+40
+
+query I
+SELECT currval('current_choices_seq');
+----
+2
+
+# S47. Evidence extraction must not replay the caller's volatile predicate.
+query II
+SELECT count(*), AGGREGATE(native_total) AT (SET y=CURRENT y-1)
+FROM current_native_metrics WHERE y=nextval('current_choices_seq');
+----
+0	NULL
+
+query I
+SELECT currval('current_choices_seq');
+----
+6
+
+statement ok
+PRAGMA enable_optimizer;

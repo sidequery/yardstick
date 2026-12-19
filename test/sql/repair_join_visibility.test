@@ -1,0 +1,149 @@
+# name: test/sql/repair_join_visibility.test
+# description: Joined measures use the caller's keys and filters without replaying volatile predicates.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+CREATE TABLE repair_join_sales(y INTEGER, r VARCHAR, x INTEGER);
+
+statement ok
+INSERT INTO repair_join_sales VALUES (1,'N',10),(1,'S',20),(2,'N',40),(2,'S',80);
+
+statement ok
+CREATE VIEW repair_join_v AS
+SELECT y,r,sum(x) AS MEASURE m,count(*) AS MEASURE n FROM repair_join_sales;
+
+# R17. Opposite-side grouping keys apply to the joined rows, including
+# computed expressions and keys reading both sides.
+query III
+SELECT a.y+1, AGGREGATE(b.m), AGGREGATE(b.n) AT (VISIBLE)
+FROM repair_join_v a JOIN repair_join_v b ON a.y=b.y+1 GROUP BY a.y+1;
+----
+3	30	2
+
+query II
+SELECT abs(a.y), AGGREGATE(b.m)
+FROM repair_join_v a JOIN repair_join_v b ON a.y=b.y+1 GROUP BY abs(a.y);
+----
+2	30
+
+query III rowsort
+SELECT abs("a""b".y), AGGREGATE(b.m), AGGREGATE("a""b".m)
+FROM repair_join_v "a""b" JOIN repair_join_v b ON "a""b".y>=b.y GROUP BY abs("a""b".y);
+----
+1	30	30
+2	150	120
+
+query II rowsort
+SELECT a.y+b.y, AGGREGATE(b.m)
+FROM repair_join_v a JOIN repair_join_v b ON a.y>=b.y GROUP BY a.y+b.y;
+----
+2	30
+3	30
+4	120
+
+# R18. CURRENT sees the original filter as well as any earlier SET.
+query I
+SELECT AGGREGATE(m) AT (VISIBLE SET y=CURRENT y-1)
+FROM repair_join_v, (VALUES (1)) d(k) WHERE y=2;
+----
+30
+
+query II
+SELECT AGGREGATE(m) AT (VISIBLE SET y=CURRENT y-1),
+       AGGREGATE(m) AT (ALL VISIBLE SET y=CURRENT y-1)
+FROM repair_join_v s CROSS JOIN (VALUES (1)) d(k) WHERE s.y=2 AND s.r='N';
+----
+10	10
+
+query I
+SELECT AGGREGATE(b.m) AT (VISIBLE SET b.y=CURRENT b.y-1)
+FROM repair_join_v a JOIN repair_join_v b ON a.r=b.r WHERE b.y=2;
+----
+30
+
+# R19. Parentheses and comma joins with table functions preserve membership.
+query II
+SELECT AGGREGATE(m), AGGREGATE(n) FROM (repair_join_v JOIN range(1,2) d(k) ON y=k);
+----
+30	2
+
+query II
+SELECT AGGREGATE(m), AGGREGATE(n) FROM repair_join_v, range(1,2) d(k) WHERE y=k;
+----
+30	2
+
+# R20. DuckDB assigns an output name to an unaliased expression.
+statement ok
+CREATE VIEW repair_join_computed AS
+SELECT abs(y), sum(x) AS MEASURE fm FROM repair_join_sales;
+
+query II
+SELECT count(*), AGGREGATE(fm) FROM repair_join_computed JOIN (SELECT 1 k) d ON "abs(y)"=k;
+----
+2	30
+
+# R20. Use values projected by each group or window, even when those values
+# are unavailable on the individual input rows.
+statement ok
+CREATE VIEW repair_join_grouped AS
+SELECT y, max(x) AS max_x, sum(x) AS MEASURE fm FROM repair_join_sales GROUP BY y;
+
+query II
+SELECT count(*), AGGREGATE(fm) FROM repair_join_grouped CROSS JOIN (SELECT 1 k) d;
+----
+2	150
+
+query II
+SELECT count(*), AGGREGATE(fm) FROM repair_join_grouped JOIN (VALUES (20),(20)) d(k) ON max_x=k;
+----
+2	30
+
+statement ok
+CREATE VIEW repair_join_window AS
+SELECT row_number() OVER (ORDER BY x) AS rn, sum(x) AS MEASURE fm FROM repair_join_sales;
+
+query II
+SELECT count(*), AGGREGATE(fm) FROM repair_join_window JOIN (SELECT 3 k) d ON rn=k;
+----
+1	40
+
+# R21. No calls to the sequence may escape a rejected rewrite.
+statement ok
+CREATE SEQUENCE repair_join_sequence START 1;
+
+statement ok
+PRAGMA disable_optimizer;
+
+statement error
+SELECT count(*), AGGREGATE(n), AGGREGATE(m)
+FROM repair_join_v JOIN (VALUES (1)) d(k) ON nextval('repair_join_sequence')<=4;
+----
+volatile or unproven join predicate
+
+statement error
+SELECT AGGREGATE(m) FROM repair_join_v, (VALUES (1)) d(k)
+WHERE nextval('repair_join_sequence')<=4;
+----
+volatile or unproven join predicate
+
+statement error
+SELECT AGGREGATE(n) FROM repair_join_v JOIN (SELECT 1 k) d
+ON (SELECT nextval('repair_join_sequence'))=1;
+----
+volatile or unproven join predicate
+
+statement error
+SELECT AGGREGATE(n) FROM repair_join_v JOIN (SELECT nextval('repair_join_sequence') k) d
+ON y=k;
+----
+volatile or unproven join predicate
+
+query I
+SELECT nextval('repair_join_sequence');
+----
+1
+
+statement ok
+PRAGMA enable_optimizer;

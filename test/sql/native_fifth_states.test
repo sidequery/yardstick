@@ -6,6 +6,50 @@ require-env YARDSTICK_NATIVE_PEG 1
 
 require yardstick
 
+statement ok
+create table f as select * from (values(1,10),(1,20),(2,40)) t(y,x);
+
+statement ok
+create view v as select y,sum(x) as measure m,count(*) as measure n,m+n as measure plus,m-n as measure minus from f;
+
+# V19. A CASE cannot implicitly retag the selected state with another formula.
+statement error
+select y,yardstick_finalize(if(y=1,aggregate(plus) export_state,aggregate(minus) export_state)) from v group by y order by y;
+----
+STRUCT to STRUCT cast must have at least one matching member
+
+statement error
+select y,yardstick_finalize(s) from
+(select y,case when y=1 then aggregate(minus) export_state else aggregate(plus) export_state end s
+ from v group by y) q;
+----
+STRUCT to STRUCT cast must have at least one matching member
+
+query II rowsort
+select y,yardstick_finalize(if(y=1,aggregate(plus) export_state,aggregate(plus) export_state)) from v group by y;
+----
+1	32
+2	41
+
+# V20. Check at the type boundary, even if the two inputs have identical native leaves.
+statement error
+select yardstick_finalize(s) from (select aggregate(plus) export_state s from v where y=1 union all select aggregate(minus) export_state from v where y=2);
+----
+STRUCT to STRUCT cast must have at least one matching member
+
+statement ok
+create table st as select aggregate(plus) export_state s from v where y=1;
+
+statement error
+insert into st select aggregate(minus) export_state from v where y=2;
+----
+STRUCT to STRUCT cast must have at least one matching member
+
+query I
+select yardstick_finalize(s) from st;
+----
+32
+
 # Even identical scalar formulas require compatible native leaves.
 statement ok
 create table sums as select yardstick_state('s0+1',struct_pack(s0:=sum(i) export_state)) s from range(3) t(i);
@@ -27,3 +71,18 @@ union all
 select yardstick_state('s0 || ''A''',struct_pack(s0:=sum(i) export_state)) from range(2) t(i);
 ----
 STRUCT to STRUCT cast must have at least one matching member
+
+statement ok
+insert into st select aggregate(plus) export_state from v where y=2;
+
+query I rowsort
+select yardstick_finalize(s) from st;
+----
+32
+41
+
+query I rowsort
+select yardstick_finalize(s) from (select aggregate(plus) export_state s from v where y=1 union all select aggregate(plus) export_state from v where y=2);
+----
+32
+41

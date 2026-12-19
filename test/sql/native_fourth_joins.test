@@ -1,0 +1,194 @@
+# name: test/sql/native_fourth_joins.test
+# description: Joined dimensions keep their source identity and original filter dependencies.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table f as select * from (values (1,10),(1,20),(2,40),(3,80),(NULL,160)) t(y,x);
+
+statement ok
+create view v as select y,sum(x) as measure m,count(*) as measure n from f;
+
+statement ok
+create table k as select * from (values (1,'a'),(1,'a'),(2,'b'),(4,'c')) d(y,z);
+
+# F17. An ON predicate cannot read a virtual measure's physical placeholder.
+statement error
+select y from v join (values(30)) d(k) on v.m=d.k;
+----
+A measure cannot be used in JOIN ON
+
+statement error
+select y from v join (values(30)) d(k) on v.y=1 and v.m is null;
+----
+A measure cannot be used in JOIN ON
+
+statement error
+select y from k semi join v on v.m is null;
+----
+A measure cannot be used in JOIN ON
+
+statement error
+select y from k anti join v on v.m is null;
+----
+A measure cannot be used in JOIN ON
+
+statement error
+select count(*) from (v join k on v.m is null) j;
+----
+A measure cannot be used in JOIN ON
+
+statement error
+select y from v join (select 30 m) d using(m);
+----
+A measure cannot be used as a USING or NATURAL join key
+
+statement error
+select y from v natural join (select 30 m) d;
+----
+A measure cannot be used as a USING or NATURAL join key
+
+statement error
+select y from (select 30 m) d natural join v;
+----
+A measure cannot be used as a USING or NATURAL join key
+
+query I
+select aggregate(v.m) from v natural join k;
+----
+70
+
+query I
+select count(*) from v join (values(1)) d(m) on v.y=d.m;
+----
+2
+
+# F24. The filter selects occurrences before deduplication, even after a shift.
+query IIII
+select aggregate(v.m) filter(where k.z='a') at(visible set v.y=2),
+       aggregate(v.m) filter(where k.z='a') at(visible all v.y),
+       aggregate(v.m) filter(where y=1) at(visible set v.y=2),
+       aggregate(v.m) filter(where v.y=1) at(visible set v.y=2)
+from v join k using(y);
+----
+NULL	30	NULL	NULL
+
+query II
+select aggregate(v.m) filter(where k.z='a') at(visible set v.y=2),
+       aggregate(v.m) filter(where k.z='a') at(visible all v.y)
+from v join k on v.y=k.y;
+----
+NULL	30
+
+# F25. An equivalent key supplies CURRENT before the local restriction is replaced.
+query IIII
+select k.y,v.m at(all v.y),aggregate(v.m) at(set v.y=2),aggregate(v.m) at(set v.y=current v.y+1)
+from v join k on v.y=k.y group by k.y order by 1;
+----
+1	310	40	40
+2	310	40	80
+
+query II
+select y,aggregate(v.m) at(visible set v.y=current v.y+1)
+from k join v using(y) group by y order by 1;
+----
+1	40
+2	80
+
+query II
+select y,aggregate(v.m) at(visible set v.y=current v.y+1)
+from v join k using(y) group by y order by 1;
+----
+1	40
+2	80
+
+# F26. A coalesced full-join key can be merged again by NATURAL or USING.
+query IIII
+select b.y,count(*),aggregate(v.m),v.m
+from v full join k using(y) natural join (select y from k) b group by b.y order by 1;
+----
+1	8	30	30
+2	1	40	40
+4	1	NULL	NULL
+
+query IIII
+select b.y,count(*),aggregate(v.m),v.m
+from v full join k using(y) join k b using(y) group by b.y order by 1;
+----
+1	8	30	30
+2	1	40	40
+4	1	NULL	NULL
+
+# F27. All lateral aliases of a projected key have the same identity.
+query III
+select d.y2,v.m,aggregate(v.m)
+from v join lateral (select s.y,s.y as y2 from k s where v.y=s.y) d on true group by d.y2 order by 1;
+----
+1	30	30
+2	40	40
+
+query III
+select d.y2,v.m,aggregate(v.m)
+from v join lateral (select s.y as y2,s.y from k s where v.y=s.y) d on true group by d.y2 order by 1;
+----
+1	30	30
+2	40	40
+
+# F28. An integer key cannot recover the spelling of a string in a joined table.
+query III
+select length(d.s),v.m,aggregate(v.m)
+from v join (values ('01'),('2'),('3')) d(s) on v.y=d.s group by length(d.s) order by 1;
+----
+1	310	120
+2	310	30
+
+query III
+select length(d.s::varchar),v.m,aggregate(v.m)
+from v join (values ('01'),('2'),('3')) d(s) on v.y=d.s group by length(d.s::varchar) order by 1;
+----
+1	310	120
+2	310	30
+
+# F29. A whole-join alias neither limits ALL nor imports unrelated dimensions.
+query IIII
+select count(*),j.m,aggregate(j.m),aggregate(j.m) at(all) from (v join k using(y)) j;
+----
+5	310	70	310
+
+query TIII
+select j.z,j.m,aggregate(j.m),aggregate(j.m) at(all)
+from (v join k using(y)) j group by j.z order by 1;
+----
+a	310	70	310
+b	310	70	310
+
+query III
+select j.y,aggregate(j.m) at(visible set j.y=current j.y+1),j.m at(all j.y)
+from (v join k using(y)) j group by j.y order by 1;
+----
+1	40	310
+2	80	310
+
+query TII
+select j.zz,j.mm,aggregate(j.mm) at(all)
+from (v join k using(y)) j(yy,mm,nn,zz) group by j.zz order by 1;
+----
+a	310	310
+b	310	310
+
+query III
+select j.y,aggregate(j.m) at(visible set j.y=current j.y+1),j.m at(all j.y)
+from (k join v using(y)) j group by j.y order by 1;
+----
+1	40	310
+2	80	310
+
+query TII
+select (select j.z),j.m,aggregate(j.m) at(all)
+from (v join k using(y)) j group by j.z order by 1;
+----
+a	310	310
+b	310	310

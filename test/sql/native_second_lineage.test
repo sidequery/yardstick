@@ -1,0 +1,149 @@
+# name: test/sql/native_second_lineage.test
+# description: Projected measures retain lexical scope, stable visible rows and distinct fact identities.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table scope_facts(y int,d int,x int);
+
+statement ok
+insert into scope_facts values (1,1,10),(1,2,20),(2,1,40);
+
+statement ok
+create view scope_v as select y,d,sum(x) as measure m,count(*) as measure facts from scope_facts;
+
+# S08. A predicate can depend on a sibling outside the retained projection.
+statement ok
+create view scope_filtered as
+with scope_f as (select 2 as k),
+     a as (select y,m from scope_v where y in (select k from scope_f))
+select y,m from a;
+
+query II
+select y,aggregate(m) from scope_filtered;
+----
+2	40
+
+statement ok
+create table scope_f as select 1 as k;
+
+query II
+select y,aggregate(m) over () from scope_filtered;
+----
+2	40
+
+statement ok
+create view scope_nested as
+with scope_f as (select 2 as k),
+     a as (select y,m*2 as measure doubled from scope_v where y in (select k from scope_f))
+select y,doubled from a;
+
+query II
+select y,aggregate(doubled) over () from scope_nested;
+----
+2	80
+
+# S09. Rebuilding materialized projections must not repeat side effects.
+statement ok
+create sequence scope_sequence;
+
+statement error
+with a as materialized (select y,d,m from scope_v where nextval('scope_sequence')<=3)
+select y,d,aggregate(m) from a;
+----
+Cannot replay a volatile measure projection
+
+query I
+select nextval('scope_sequence');
+----
+1
+
+# Window lowering replaces the input and can run it exactly once.
+query III rowsort
+with a as materialized (select y,d,m from scope_v where nextval('scope_sequence')<=4)
+select y,d,aggregate(m) over () from a;
+----
+1	1	70
+1	2	70
+2	1	70
+
+query I
+select currval('scope_sequence');
+----
+4
+
+# S11. LIMIT on a later relation sees the same first group as the caller.
+statement ok
+set default_order='desc';
+
+query III
+with a as (select y,m from scope_v order by y desc,d),
+     b as (select y,m from a limit 1)
+select y,aggregate(m),aggregate(m) at(all) from b;
+----
+2	40	40
+
+query II
+with a as (select y,m from scope_v order by y desc,d),
+     b as (select y,m from a limit 1)
+select y,aggregate(m) over () from b;
+----
+2	40
+
+statement ok
+reset default_order;
+
+# S15. An empty grand total is one visible row with no underlying facts.
+query III
+with a as (select count(*) n,m,facts from scope_v where y>9 group by ())
+select n,aggregate(m) over (),aggregate(facts) over () from a;
+----
+0	NULL	0
+
+query IIII
+with a as (select count(*) n,m,facts from scope_v where y>9 group by ()),
+     b as (select n,m,facts,count(*) as measure nrows from a)
+select n,aggregate(nrows),aggregate(m),aggregate(facts) from b;
+----
+0	1	NULL	0
+
+# Retain both the original FILTER and the shifted context of grouped leaves.
+statement ok
+create view scope_shifted as
+select y,count(*) filter(where d=1) as measure passing,
+       passing at(set y=current y-1) as measure earlier
+from scope_facts;
+
+query III rowsort
+with a as (select y,passing,earlier from scope_shifted group by rollup(y))
+select y,aggregate(passing),aggregate(earlier) from a where y is not null group by y;
+----
+1	1	0
+2	1	1
+
+query II
+with a as (select count(*) n,passing from scope_shifted where y>9 group by ())
+select n,aggregate(passing) from a;
+----
+0	0
+
+# S16. UNNEST expands the visible relation without multiplying facts.
+query III
+with a as (select y,unnest([1,2]) u,m from scope_v)
+select count(*),aggregate(m),aggregate(m) filter(where u=2) from a;
+----
+6	70	70
+
+query III rowsort
+with a as (select y,d,unnest([1,2]) u,m from scope_v)
+select y,u,aggregate(m) over () from a;
+----
+1	1	70
+1	1	70
+1	2	70
+1	2	70
+2	1	70
+2	2	70

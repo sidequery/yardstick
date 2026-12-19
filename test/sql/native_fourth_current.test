@@ -1,0 +1,167 @@
+# name: test/sql/native_fourth_current.test
+# description: CURRENT preserves grouped keys, comparison semantics and typed ambiguity.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table fourth_facts as select * from
+    (values (1,'N',10),(1,'S',20),(2,'N',40),(2,'S',80)) t(y,r,x);
+
+statement ok
+create view fourth_v as select y,r,sum(x) as measure m from fourth_facts;
+
+# F45. A subtotal has no current expression key.
+query III rowsort
+select abs(y),aggregate(m) at(where y=current abs(y)),
+       aggregate(m) at(set abs(y)=coalesce(current abs(y),2))
+from fourth_v group by rollup(abs(y));
+----
+1	30	30
+2	120	120
+NULL	NULL	120
+
+query III rowsort
+select y+1,grouping(y+1),aggregate(m) at(set y+1=current(y+1))
+from fourth_v group by grouping sets ((y+1),());
+----
+2	0	30
+3	0	120
+NULL	1	NULL
+
+# F46. Equality, intersection and deduplication use the projected collation.
+statement ok
+create view fourth_nocase as
+select y,r collate nocase as r,sum(x) as measure m from fourth_facts;
+
+query II
+select aggregate(m) at(set r='n' visible set r=current r),
+       aggregate(m) at(set r in ('n','N') set r=current r)
+from fourth_nocase where r='N';
+----
+50	50
+
+query I
+select aggregate(m) at(set r=current r) from fourth_nocase where r='N' and r='n';
+----
+50
+
+query I
+select aggregate(m) at(set r=current r) from fourth_v where r='N' and r='n';
+----
+NULL
+
+# F47. Adjacent integer keys can compare equal after promotion.
+statement ok
+create view fourth_precise as select y,sum(x) as measure m from
+    (values (16777215,10),(16777216,20),(16777217,40)) t(y,x);
+
+query III
+select aggregate(m) at(set y=16777216::float),
+       aggregate(m) at(set y=16777216::float set y=current y-1),
+       aggregate(m) at(set y=16777216::double set y=current y-1)
+from fourth_precise;
+----
+60	NULL	10
+
+query I
+select aggregate(m) at(set y=current y-1) from fourth_precise where y=16777216::float;
+----
+NULL
+
+query II
+select aggregate(m) at(set y=2::float set y=current y-1),
+       aggregate(m) at(set y=2::double set y=current y-1) from fourth_v;
+----
+30	30
+
+query II
+select aggregate(m) at(set y=16777218::float set y=current y-1),
+       aggregate(m) at(set y in (16777216,2e10::float) set y=current y-1)
+from fourth_precise;
+----
+40	NULL
+
+statement ok
+create view fourth_big as select y,sum(x) as measure m from
+    (values (9007199254740991,10),(9007199254740992,20),(9007199254740993,40)) t(y,x);
+
+query II
+select aggregate(m) at(set y=9007199254740992::double),
+       aggregate(m) at(set y=9007199254740992::double set y=current y-1)
+from fourth_big;
+----
+60	NULL
+
+# F52. A relation prefix is independent of a struct's field path.
+statement ok
+create view fourth_struct as
+select y+10 as y,struct_pack(y:=y,child:=struct_pack(y:=y)) as detail,sum(x) as measure m
+from fourth_facts;
+
+query II
+select aggregate(m) at(set detail.y=current detail.y-1),
+       aggregate(m) at(set detail.child.y=current v.detail.child.y-1)
+from fourth_struct v where v.detail.y=2 and v.detail.child.y=2;
+----
+30	30
+
+# F53. Ambiguous dimensions still bind and keep their type.
+query III
+select aggregate(m) at(set y=if(typeof(current y)='INTEGER',1,2)),
+       aggregate(m) at(set y=if(typeof(current r)='VARCHAR',1,2)),
+       aggregate(m) at(set y=if(typeof(current abs(y))='INTEGER',1,2))
+from fourth_v;
+----
+30	30	30
+
+statement error
+select aggregate(m) at(set y=coalesce(current(not_a_func(y)),2)) from fourth_v;
+----
+not_a_func
+
+# F55. Distinct placeholders and expressions can evaluate to equal bounds.
+query IIII
+select aggregate(m) at(set y=2 where y between current y and current y set y=current y-1),
+       aggregate(m) at(where y between 2 and 1+1 set y=current y-1),
+       aggregate(m) at(where y between 1 and 2 set y=current y-1),
+       aggregate(m) at(where y=2 and y between 1 and 3 set y=current y-1)
+from fourth_v;
+----
+30	30	NULL	30
+
+query II
+select aggregate(m) at(set y=2 visible set y=current y-1),
+       aggregate(m) at(set y=1 visible set y=current y+1)
+from fourth_v where y between 2 and 3;
+----
+30	NULL
+
+query I
+select aggregate(m) at(set y=1 visible set y=current y+1)
+from fourth_v where y between 2 and 3 or y=2;
+----
+NULL
+
+# An independent constant can invalidate a finite choice, even on empty input.
+query I
+select aggregate(m) at(set y=current y-1) from fourth_v where y=2 and false;
+----
+NULL
+
+query II
+select aggregate(m) at(where null and y=2 set y=current y-1),
+       aggregate(m) at(where 1=1 and y=2 set y=current y-1)
+from fourth_v;
+----
+NULL	30
+
+query III
+select aggregate(m) at(where y=2 or false set y=current y-1),
+       aggregate(m) at(where null or y=2 set y=current y-1),
+       aggregate(m) at(where true or y=2 set y=current y-1)
+from fourth_v;
+----
+30	30	NULL

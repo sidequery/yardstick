@@ -72,9 +72,32 @@ FROM review_alias_v GROUP BY year, amount HAVING amount >= 15;
 2023	30	16
 2024	20	21
 
+# A compound key binds the grouped input. A bare ORDER BY key binds
+# the output alias. Keep both paired with native aggregate controls.
+query II
+SELECT year, SUM(amount) AS amount
+FROM review_alias_sales GROUP BY year, amount ORDER BY amount + 1;
+----
+2023	30
+2024	20
+
 query II
 SELECT year, AGGREGATE(revenue) AS amount
 FROM review_alias_v GROUP BY year, amount ORDER BY amount + 1;
+----
+2023	30
+2024	20
+
+query II
+SELECT year, SUM(amount) AS amount
+FROM review_alias_sales GROUP BY year, amount ORDER BY amount;
+----
+2024	20
+2023	30
+
+query II
+SELECT year, AGGREGATE(revenue) AS amount
+FROM review_alias_v GROUP BY year, amount ORDER BY amount;
 ----
 2024	20
 2023	30
@@ -143,36 +166,46 @@ SELECT v.* EXCLUDE (amount, revenue), AGGREGATE(revenue) FROM review_alias_v v;
 2023	North	30
 2024	North	20
 
-# A `SELECT *` measure view records no column list, so one dimension cannot be
-# released from a join's visibility. Both entry points say so.
+# A bound projection star exposes the individual dimensions needed to
+# release year from the join context while keeping the region restriction.
 statement ok
 CREATE VIEW review_alias_star_v AS SELECT *, SUM(amount) AS MEASURE star_revenue FROM review_alias_sales;
 
-statement error
+# The grouping key belongs to the joined relation, even when the star view
+# is first in FROM. It is not a column of the measure's recomputation source.
+query TIII
+SELECT label, star_revenue, AGGREGATE(star_revenue), star_revenue AT (VISIBLE)
+FROM review_alias_star_v JOIN (VALUES (2023, 'old')) labels(year, label) USING (year)
+GROUP BY label;
+----
+old	50	30	30
+
+query II rowsort
 SELECT year, AGGREGATE(star_revenue) AT (VISIBLE SET year=year-1) FROM review_alias_star_v
 JOIN (SELECT 'North' AS region) r ON r.region=review_alias_star_v.region GROUP BY year;
 ----
-needs the measure view to list its columns
+2023	NULL
+2024	30
 
-statement error
+query II rowsort
 SELECT * FROM yardstick($$SELECT year, AGGREGATE(star_revenue) AT (VISIBLE SET year=year-1) FROM review_alias_star_v
 JOIN (SELECT 'North' AS region) r ON r.region=review_alias_star_v.region GROUP BY year$$);
 ----
-needs the measure view to list its columns
+2023	NULL
+2024	30
 
-# A CTE that removes rows cannot feed a grouped measure, which recomputes from
-# the defining view. The same filter in the consuming query is visible.
-statement error
+# Grouped measures recompute over the identities that survive the CTE.
+query TI
 WITH c AS (SELECT * FROM review_alias_v WHERE amount > 15)
 SELECT region, AGGREGATE(revenue) FROM c GROUP BY region;
 ----
-which filters, groups, or limits its rows
+North	20
 
-statement error
-WITH c AS (SELECT * FROM review_alias_v LIMIT 1)
+query TI
+WITH c AS (SELECT * FROM review_alias_v ORDER BY amount LIMIT 1)
 SELECT region, AGGREGATE(revenue) FROM c GROUP BY region;
 ----
-which filters, groups, or limits its rows
+North	15
 
 query TI
 WITH c AS (SELECT * FROM review_alias_v)
@@ -187,33 +220,32 @@ SELECT DISTINCT region, AGGREGATE(revenue) OVER (PARTITION BY region) FROM c;
 ----
 North	20
 
-# A plain view or derived table hides how its rows were selected, so a grouped
-# measure cannot be recomputed through it, whether or not it filters.
+# Both direct and indirect projections retain the filter on the original facts.
 statement ok
 CREATE VIEW review_alias_filtered AS SELECT * FROM review_alias_v WHERE amount > 15;
 
-statement error
+query TI
 SELECT region, AGGREGATE(revenue) FROM review_alias_filtered GROUP BY region;
 ----
-is read through review_alias_filtered, which does not define it
+North	20
 
 statement ok
 CREATE VIEW review_alias_indirect AS SELECT * FROM review_alias_filtered;
 
-statement error
+query TI
 SELECT region, AGGREGATE(revenue) FROM review_alias_indirect GROUP BY region;
 ----
-is read through review_alias_indirect, which does not define it
+North	20
 
-statement error
+query TI
 SELECT region, AGGREGATE(revenue) FROM (SELECT * FROM review_alias_v WHERE amount > 15) GROUP BY region;
 ----
-is read through a derived table, which does not define it
+North	20
 
-statement error
+query TI
 SELECT region, AGGREGATE(t.revenue) FROM (SELECT * FROM review_alias_v) AS t GROUP BY region;
 ----
-is read through t, which does not define it
+North	50
 
 # A join that reads the defining view still resolves an unqualified measure,
 # even when a derived table comes first in FROM.

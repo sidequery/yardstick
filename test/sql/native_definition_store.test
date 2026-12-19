@@ -65,3 +65,42 @@ query I
 SELECT AGGREGATE(total) AT (ALL) FROM stored_window;
 ----
 70
+
+# Store validation binds the decorated sibling formula before publishing it.
+statement ok
+CREATE VIEW stored_sibling AS
+SELECT region, SUM(amount) AS MEASURE m, COUNT(*) AS MEASURE n,
+       AGGREGATE(m) FILTER (WHERE region='N') AS MEASURE north,
+       AGGREGATE(m-n) FILTER (WHERE region='S') AS MEASURE south_net
+FROM native_definition_sales;
+
+query II
+SELECT AGGREGATE(north), AGGREGATE(south_net) FROM stored_sibling;
+----
+30	39
+
+# Source spans still refer to the declaration when AS and MEASURE span lines.
+statement ok
+CREATE VIEW stored_captured AS
+SELECT region, SUM(amount) AS
+       MEASURE m, COUNT(*) AS
+       MEASURE n, (SELECT AGGREGATE(m-n) FILTER (WHERE region='N')) AS
+       MEASURE net FROM native_definition_sales;
+
+query I
+SELECT AGGREGATE(net) FROM stored_captured;
+----
+28
+
+statement error
+CREATE OR REPLACE VIEW stored_sibling AS
+SELECT region, SUM(amount) AS MEASURE m,
+       AGGREGATE(m) FILTER (WHERE missing_region='N') AS MEASURE north
+FROM native_definition_sales;
+----
+missing_region
+
+query II
+SELECT AGGREGATE(north), AGGREGATE(south_net) FROM stored_sibling;
+----
+30	39
