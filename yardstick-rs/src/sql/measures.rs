@@ -2365,7 +2365,6 @@ fn find_top_level_keyword(sql: &str, keyword: &str, start: usize) -> Option<usiz
     let mut in_single = false;
     let mut in_double = false;
     let mut in_backtick = false;
-    let mut in_bracket = false;
     let mut in_dollar_quote: Option<String> = None;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
@@ -2430,14 +2429,6 @@ fn find_top_level_keyword(sql: &str, keyword: &str, start: usize) -> Option<usiz
             continue;
         }
 
-        if in_bracket {
-            if c == ']' {
-                in_bracket = false;
-            }
-            i += 1;
-            continue;
-        }
-
         if let Some(delimiter) = dollar_quote_delimiter_at(sql, i) {
             if sql[i + delimiter.len()..].contains(delimiter) {
                 in_dollar_quote = Some(delimiter.to_string());
@@ -2474,17 +2465,15 @@ fn find_top_level_keyword(sql: &str, keyword: &str, start: usize) -> Option<usiz
                 i += 1;
                 continue;
             }
-            '[' => {
-                in_bracket = true;
-                i += 1;
-                continue;
-            }
-            '(' => {
+            // DuckDB list literals and subscripts can nest inside calls.
+            // Skipping to the first ']' would lose the opening parentheses
+            // and hide the outer FROM when we insert a correlation alias.
+            '(' | '[' => {
                 depth += 1;
                 i += 1;
                 continue;
             }
-            ')' => {
+            ')' | ']' => {
                 depth -= 1;
                 i += 1;
                 continue;
@@ -7017,6 +7006,7 @@ fn current_context_value(
     }
     // A later VISIBLE constraint can reduce a multi-valued SET IN to a
     // singleton. Do not discard its choices before intersecting contexts.
+    let mut filter_operands = None;
     match binding {
         Some(CurrentValue::Scalar(value)) if domains.is_empty() && filters.is_empty() => return format!("({value})"),
         Some(CurrentValue::Scalar(value)) => domains.push(format!("[struct_pack(v := {value})]")),
@@ -7026,10 +7016,16 @@ fn current_context_value(
                 .unwrap_or_else(|| format!("[{}]", values.iter().map(|value|
                     format!("struct_pack(v := {value})")).collect::<Vec<_>>().join(", ")));
             if !domains.is_empty() {
+                // DuckDB 1.5 cannot capture a lateral SET row in a lambda
+                // that also depends on the outer aggregate. Pass its fields
+                // as lambda inputs, preserving their individual SQL types.
+                filter_operands = Some(operands);
                 filters.push(if *null_safe {
-                    format!("__ys_current_item.v IS NOT DISTINCT FROM {operands}")
+                    "__ys_current_item.v IS NOT DISTINCT FROM __ys_inputs[2][1]".to_string()
                 } else {
-                    format!("__ys_current_item.v IN ({operands})")
+                    let fields = (1..=values.len()).map(|i| format!("__ys_inputs[2][{i}]"))
+                        .collect::<Vec<_>>().join(", ");
+                    format!("__ys_current_item.v IN ({fields})")
                 });
             }
             domains.push(choices);
@@ -7040,7 +7036,10 @@ fn current_context_value(
         .reduce(|left, right| intersect_choices(&left, &right)) else {
         return format!("cast_to_type(NULL, {type_reference})");
     };
-    if !filters.is_empty() {
+    if let Some(operands) = filter_operands {
+        domain = format!("list_transform([row({domain}, row({operands}))], lambda __ys_inputs:
+            list_filter(__ys_inputs[1], lambda __ys_current_item: {}))[1]", filters.join(" AND "));
+    } else if !filters.is_empty() {
         domain = format!("list_filter({domain}, lambda __ys_current_item: {})", filters.join(" AND "));
     }
     singleton_choice(&domain)
@@ -12501,6 +12500,12 @@ FROM orders"#;
             extract_table_and_alias_from_sql("SELECT * FROM orders AS /* source */ o"),
             Some(("orders".to_string(), Some("o".to_string())))
         );
+    }
+
+    #[test]
+    fn test_insert_primary_table_alias_after_nested_lists() {
+        let sql = "SELECT list_transform([row([1, 2], ']')], lambda x: x[1]) FROM sales_v";
+        assert_eq!(insert_primary_table_alias(sql, "_outer"), Some(format!("{sql} _outer")));
     }
 
     #[test]

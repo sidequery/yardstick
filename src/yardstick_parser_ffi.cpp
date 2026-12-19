@@ -6111,7 +6111,11 @@ string duckdb::CurrentDomainSQL(const string &values, const string &type_referen
     // Keep the comparison in DuckDB's common type. A failed or lossy cast
     // cannot prove a dimension value. In particular, numeric equality on a
     // string key may match both '1' and '01', so it cannot prove uniqueness.
-    auto typed = "TRY(cast_to_type(__ys_value, " + type_reference + "))";
+    // The type reference can contain ANY_VALUE, which DuckDB 1.5 rejects
+    // inside TRY. Bind a typed NULL alongside the operands before entering
+    // the lambda so TRY only sees scalar arguments, even on an empty scan.
+    auto domain = "struct_pack(choices := [" + values + "], key := cast_to_type(NULL, " + type_reference + "))";
+    string typed = "TRY(cast_to_type(__ys_value, __ys_domain.key))";
     string comparison = null_safe ? " IS NOT DISTINCT FROM " : " = ";
     // Check both adjacent integers in the comparison type. Above 2^24
     // a FLOAT can still be unique when both halfway values round away.
@@ -6120,13 +6124,14 @@ string duckdb::CurrentDomainSQL(const string &values, const string &type_referen
         return "try_cast(__ys_value AS DOUBLE) = CASE typeof(__ys_value) WHEN 'FLOAT' THEN TRY(CAST(" +
             integer + " AS FLOAT)) WHEN 'DOUBLE' THEN TRY(CAST(" + integer + " AS DOUBLE)) END";
     };
-    auto ambiguous = "(typeof(" + type_reference + ") = 'VARCHAR' AND typeof(__ys_value) <> 'VARCHAR') OR "
-        "(typeof(" + type_reference + ") IN ('INTEGER','UINTEGER','BIGINT','UBIGINT','HUGEINT','UHUGEINT') AND "
+    auto ambiguous = "(typeof(__ys_domain.key) = 'VARCHAR' AND typeof(__ys_value) <> 'VARCHAR') OR "
+        "(typeof(__ys_domain.key) IN ('INTEGER','UINTEGER','BIGINT','UBIGINT','HUGEINT','UHUGEINT') AND "
         "typeof(__ys_value) IN ('FLOAT','DOUBLE') AND " + typed + " IS NOT NULL AND "
         "(try_cast(__ys_value AS HUGEINT) IS NULL OR " + neighbor(" - 1") + " OR " + neighbor(" + 1") + "))";
-    return "list_transform([" + values + "], lambda __ys_value: CASE WHEN __ys_value IS NOT NULL AND (" +
-           ambiguous + ") THEN struct_pack(v := cast_to_type(NULL, " +
-           type_reference + ")) WHEN __ys_value" + comparison + typed + " THEN struct_pack(v := " + typed + ") END)";
+    return "list_transform([" + domain + "], lambda __ys_domain: list_transform(__ys_domain.choices, "
+           "lambda __ys_value: CASE WHEN __ys_value IS NOT NULL AND (" + ambiguous +
+           ") THEN struct_pack(v := __ys_domain.key) WHEN __ys_value" + comparison + typed +
+           " THEN struct_pack(v := " + typed + ") END))[1]";
 #endif
 }
 

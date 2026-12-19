@@ -79,6 +79,22 @@ FROM current_metrics WHERE y=2;
 30	NULL	NULL	30
 
 # S47. CURRENT has the dimension's type, including with a string literal.
+# The INTEGER type witness survives an empty outer scan. Out-of-range
+# choices cannot match, and a representable choice still drives the shift.
+query II
+SELECT AGGREGATE(current_total) AT (SET y IN (2,2147483648) SET y=CURRENT y-1),
+       AGGREGATE(current_total) AT (SET y IN (2147483648) SET y=CURRENT y-1)
+FROM current_metrics WHERE false;
+----
+30	NULL
+
+# The VISIBLE intersection reads a prior SET row as well as the outer key.
+query I
+SELECT AGGREGATE(current_total) AT (SET y IN (2,2147483648) VISIBLE SET y=CURRENT y-1)
+FROM current_metrics WHERE y=2;
+----
+30
+
 query I
 SELECT AGGREGATE(current_total) AT (SET y=CURRENT y-1) FROM current_metrics WHERE y='2';
 ----
