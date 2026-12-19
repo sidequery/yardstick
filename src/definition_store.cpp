@@ -1438,6 +1438,222 @@ static QueryNode *StatementQuery(SQLStatement &statement) {
     return query;
 }
 
+#if YARDSTICK_GRAMMAR_EXTENSION
+static string NormalizeCopyOut(const string &sql, CopyInfo &copy) {
+    if (copy.is_from || copy.select_statement) return sql;
+    auto table = make_uniq<BaseTableRef>();
+    table->SetQualifiedName(copy.GetQualifiedName());
+    SelectStatement source;
+    auto select = make_uniq<SelectNode>();
+    select->from_table = std::move(table);
+    source.node = std::move(select);
+    if (!NeedsYardstickBinding(*CurrentNativeYardstickClientContext(), source)) return sql;
+    vector<string> columns;
+    for (auto &column : copy.select_list) columns.push_back(QuoteIdentifier(NameString(column)));
+    auto projection = columns.empty() ? "*" : StringUtil::Join(columns, ", ");
+    // Preserve the caller's file expression and COPY options byte for byte.
+    idx_t start = 0;
+    for (auto &token : Parser::Tokenize(sql)) {
+        if (token.type != SimplifiedTokenType::SIMPLIFIED_TOKEN_KEYWORD) continue;
+        auto pos = token.start;
+        if (!start && StringUtil::CIEquals(sql.substr(pos, 4), "COPY")) start = pos + 4;
+        if (start && StringUtil::CIEquals(sql.substr(pos, IdentifierEnd(sql, pos) - pos), "TO")) {
+            return sql.substr(0, start) + " (SELECT " + projection + " FROM " +
+                   copy.GetQualifiedName().ToString() + ") " + sql.substr(pos);
+        }
+    }
+    throw BinderException("Could not locate the measure input in COPY TO");
+}
+
+// A write's source is terminal. Project its referenced dimensions and
+// measures, so dimension-only writes retain duplicate rows and an unrelated
+// measure never contributes an extra group key or side effect.
+string NormalizeNativeDmlInputs(const string &sql, SQLStatement &statement) {
+    if (statement.type == StatementType::EXPLAIN_STATEMENT) {
+        return NormalizeNativeDmlInputs(sql, *statement.Cast<ExplainStatement>().stmt);
+    }
+    if (statement.type == StatementType::COPY_STATEMENT) {
+        return NormalizeCopyOut(sql, *statement.Cast<CopyStatement>().info);
+    }
+    auto query = StatementQuery(statement);
+    if (!query) return sql;
+    vector<TableRef *> inputs;
+    TableRef *target;
+    vector<unique_ptr<ParsedExpression> *> expressions;
+    std::unordered_map<TableRef *, identifier_set_t> join_keys;
+    bool all_columns = false;
+    auto inspect = [&](unique_ptr<ParsedExpression> &expr) {
+        if (expr) expressions.push_back(&expr);
+    };
+    if (query->type == QueryNodeType::UPDATE_QUERY_NODE) {
+        auto &update = query->Cast<UpdateQueryNode>();
+        target = update.table.get();
+        if (update.from_table) inputs.push_back(update.from_table.get());
+        inspect(update.set_info->condition);
+        for (auto &value : update.set_info->expressions) inspect(value);
+    } else if (query->type == QueryNodeType::DELETE_QUERY_NODE) {
+        auto &del = query->Cast<DeleteQueryNode>();
+        target = del.table.get();
+        for (auto &ref : del.using_clauses) inputs.push_back(ref.get());
+        inspect(del.condition);
+    } else if (query->type == QueryNodeType::MERGE_QUERY_NODE) {
+        auto &merge = query->Cast<MergeQueryNode>();
+        target = merge.target.get();
+        inputs.push_back(merge.source.get());
+        inspect(merge.join_condition);
+        join_keys[merge.source.get()].insert(merge.using_columns.begin(), merge.using_columns.end());
+        for (auto &entry : merge.actions) {
+            for (auto &action : entry.second) {
+                inspect(action->condition);
+                if (action->update_info) {
+                    for (auto &value : action->update_info->expressions) inspect(value);
+                } else if (action->action_type == MergeActionType::MERGE_UPDATE ||
+                           (action->action_type == MergeActionType::MERGE_INSERT &&
+                            !action->default_values && action->expressions.empty())) {
+                    all_columns = true; // implicit INSERT or UPDATE by name/position
+                }
+                for (auto &value : action->expressions) inspect(value);
+            }
+        }
+    } else {
+        return sql;
+    }
+    std::map<idx_t, pair<idx_t, string>, std::greater<idx_t>> edits;
+    auto tokens = Parser::Tokenize(sql);
+    auto layout = [&](TableRef &ref, bool original = false, Identifier qualifier = Identifier()) {
+        SelectNode probe;
+        probe.from_table = ref.Copy();
+        if (original) probe.from_table->column_name_alias.clear();
+        probe.select_list.push_back(make_uniq<StarExpression>(qualifier));
+        return BindNativeYardstickProbe(probe, {query}).names;
+    };
+    auto roots = inputs;
+    roots.push_back(target);
+    auto qualified = [&](const Identifier &relation, const Identifier &name) {
+        for (auto *root : roots) {
+            if (!HasNativeQualifier(*root, relation)) continue;
+            auto columns = layout(*root, false, relation);
+            if (std::find(columns.begin(), columns.end(), name) != columns.end()) return true;
+        }
+        return false;
+    };
+    for (idx_t i = 0; i < inputs.size(); ++i) {
+        auto &ref = *inputs[i];
+        if (ref.type == TableReferenceType::JOIN) {
+            auto &join = ref.Cast<JoinRef>();
+            inputs.push_back(join.left.get());
+            inputs.push_back(join.right.get());
+            inspect(join.condition);
+            auto keys = join_keys[&ref];
+            keys.insert(join.using_columns.begin(), join.using_columns.end());
+            if (join.ref_type == JoinRefType::NATURAL) {
+                auto left = layout(*join.left);
+                for (auto &key : layout(*join.right)) {
+                    if (std::find(left.begin(), left.end(), key) != left.end()) keys.insert(key);
+                }
+            }
+            join_keys[join.left.get()] = keys;
+            join_keys[join.right.get()] = std::move(keys);
+        }
+    }
+    // A scalar or lateral subquery can capture a source column, but names supplied
+    // by its own FROM and lambda parameters must never change write grain.
+    struct Reference {
+        const ColumnRefExpression *column;
+        string field;
+    };
+    vector<Reference> references;
+    bool inspected = false;
+    for (auto *input : inputs) {
+        auto &ref = *input;
+        if (ref.type != TableReferenceType::BASE_TABLE) continue;
+        auto &base = ref.Cast<BaseTableRef>();
+        auto name = GetName(base);
+        if (!name.schema.empty() || !query->cte_map.map.contains(base.Table())) {
+            SelectStatement source;
+            auto select = make_uniq<SelectNode>();
+            select->from_table = ref.Copy();
+            source.node = std::move(select);
+            if (!NeedsYardstickBinding(*CurrentNativeYardstickClientContext(), source)) continue;
+        }
+        if (!ref.query_location.IsValid() || base.at_clause) {
+            throw BinderException("Use an explicit SELECT to evaluate this measure input in DML");
+        }
+        auto alias = ref.alias.empty() ? base.Table() : ref.alias;
+        if (!inspected) {
+            auto collect = [&](const ColumnRefExpression &column, const string &field) {
+                references.push_back({&column, field});
+            };
+            for (auto *expr : expressions) VisitNativeFreeColumns(*expr, *query, collect);
+            // Visit leaves separately so the join's left input remains visible
+            // as a dependency of a lateral right input.
+            for (auto *leaf : inputs) {
+                if (leaf->type == TableReferenceType::SUBQUERY || leaf->type == TableReferenceType::TABLE_FUNCTION ||
+                    leaf->type == TableReferenceType::EXPRESSION_LIST) {
+                    VisitNativeFreeColumns(*leaf, *query, collect);
+                }
+            }
+            inspected = true;
+        }
+        auto names = layout(ref, true);
+        auto exposed = names;
+        for (idx_t i = 0; i < exposed.size() && i < ref.column_name_alias.size(); ++i) {
+            exposed[i] = ref.column_name_alias[i];
+        }
+        auto wanted = join_keys[input];
+        bool whole = all_columns;
+        for (auto &reference : references) {
+            auto column = reference.column;
+            auto &path = column->ColumnNames();
+            if (path.size() == 1) {
+                if (path.front() == alias && !reference.field.empty()) {
+                    wanted.insert(Identifier(reference.field));
+                } else {
+                    wanted.insert(path.front());
+                    whole |= path.front() == alias;
+                }
+                continue;
+            }
+            idx_t prefix = 0;
+            if (ref.alias.empty() && !name.schema.empty()) {
+                if (path.size() >= 3 && path[0] == base.GetQualifiedName().Schema() && path[1] == alias) prefix = 1;
+                if (path.size() >= 4 && path[0] == base.GetQualifiedName().Catalog() &&
+                    path[1] == base.GetQualifiedName().Schema() && path[2] == alias) prefix = 2;
+            }
+            if (!prefix && std::find(exposed.begin(), exposed.end(), path[0]) != exposed.end() &&
+                !qualified(path[0], path[1])) {
+                // detail.n can name a field of a struct column. DuckDB prefers
+                // a relation called detail only if it supplies n.
+                wanted.insert(path[0]);
+                continue;
+            }
+            if (path[prefix] != alias) continue;
+            wanted.insert(path[prefix + 1]);
+            if (prefix) {
+                // A derived relation retains just the table alias.
+                auto location = column->GetQueryLocation();
+                if (!location.IsValid()) throw BinderException("Use an alias for the qualified DML input");
+                vector<string> names;
+                for (idx_t i = prefix; i < path.size(); ++i) names.push_back(QuoteIdentifier(NameString(path[i])));
+                edits[location.Start()] = {location.End(), StringUtil::Join(names, ".")};
+            }
+        }
+        vector<string> projection;
+        for (idx_t i = 0; i < names.size(); ++i) {
+            if (whole || wanted.count(exposed[i])) projection.push_back(QuoteIdentifier(NameString(names[i])));
+            else if (i < ref.column_name_alias.size()) projection.push_back("NULL"); // preserve alias positions
+        }
+        if (projection.empty()) continue;
+        auto span = BaseTableSpan(sql, tokens, base);
+        edits[span.first] = {span.first, "(SELECT " + StringUtil::Join(projection, ", ") + " FROM "};
+        edits[span.second] = {span.second, ref.alias.empty() ? ") AS " + QuoteIdentifier(name.name) : ")"};
+    }
+    auto result = sql;
+    for (auto &edit : edits) result.replace(edit.first, edit.second.first - edit.first, edit.second.second);
+    return result;
+}
+#endif
+
 // Yardstick treats main.v as the permanent view under a TEMP shadow. Pin
 // the row source to the same catalog used for its measure expressions.
 void QualifyPermanentViewReferences(ClientContext &context, SQLStatement &statement) {
