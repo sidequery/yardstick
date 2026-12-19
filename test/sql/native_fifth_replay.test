@@ -253,6 +253,32 @@ select aggregate(r) from mf_default();
 ----
 140
 
+# DuckDB includes optional names in the parameter list. Check projection
+# values as well as aggregation, with both omitted and explicit defaults.
+query II rowsort
+select * from mf_default();
+----
+1	60
+2	80
+
+statement ok
+create macro mixed_args(yr,a:='m') as table select y,r from query_table(a) where y=yr;
+
+query II
+select * from mixed_args(1);
+----
+1	60
+
+query II
+select * from mixed_args(2,a:='plain');
+----
+2	40
+
+statement error
+select * from mf_default(garbage:='m');
+----
+does not support the supplied arguments
+
 query II rowsort
 select * from mf(a:='m');
 ----
