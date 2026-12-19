@@ -21,6 +21,12 @@ SELECT AGGREGATE(total) FROM native_star_view;
 ----
 375.0
 
+query IR rowsort
+SELECT fiscal_year, AGGREGATE(total) FROM native_star_view GROUP BY fiscal_year;
+----
+2022	150.0
+2023	225.0
+
 statement ok
 CREATE TEMP TABLE native_star_session(year INTEGER, amount INTEGER);
 

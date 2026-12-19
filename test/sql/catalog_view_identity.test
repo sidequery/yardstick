@@ -1,0 +1,62 @@
+# name: test/sql/catalog_view_identity.test
+# description: Read rows and measure expressions from one DuckDB view version.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+CREATE TABLE identity_facts AS SELECT 7 AS i;
+
+statement ok
+CREATE VIEW identity_v AS SELECT i, SUM(i) AS MEASURE total FROM identity_facts;
+
+statement ok
+ATTACH ':memory:' AS identity_db;
+
+statement ok
+CREATE VIEW identity_db.main.identity_v AS
+SELECT i + 10 AS i, SUM(i * 3) AS MEASURE total FROM memory.main.identity_facts;
+
+query II
+SELECT min(i), AGGREGATE(total) FROM identity_db.identity_v;
+----
+17	21
+
+# The batch declaration is the only source for the implicit measure.
+statement ok
+CREATE TEMP VIEW identity_batch AS SELECT i, SUM(i * 4) AS MEASURE total FROM identity_facts;
+CREATE TABLE identity_result AS SELECT total FROM identity_batch;
+ALTER VIEW identity_batch RENAME TO identity_moved;
+
+query I
+SELECT * FROM identity_result;
+----
+28
+
+query I
+SELECT count(*) FROM duckdb_views() WHERE view_name IN ('identity_batch', 'identity_moved');
+----
+0
+
+statement ok
+SET yardstick_definition_table='temp.main.identity_defs';
+
+statement ok
+CREATE TEMP VIEW identity_local AS SELECT i, SUM(i * 5) AS MEASURE total FROM identity_facts;
+CREATE TABLE identity_configured AS SELECT AGGREGATE(total) AS n FROM identity_local;
+
+query I
+SELECT n FROM identity_configured;
+----
+35
+
+statement ok
+CREATE VIEW identity_stored AS SELECT i, SUM(i * 2) AS MEASURE amt FROM identity_facts;
+
+query II
+SELECT AGGREGATE(total), AGGREGATE(amt) FROM identity_v JOIN identity_stored USING(i);
+----
+7	14
+
+statement ok
+RESET yardstick_definition_table;

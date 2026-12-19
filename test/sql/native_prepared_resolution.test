@@ -1,0 +1,251 @@
+# name: test/sql/native_prepared_resolution.test
+# description: SQL EXECUTE binds measures in the current namespace and snapshot.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE prep_data(i INTEGER);
+
+statement ok
+INSERT INTO prep_data VALUES (7);
+
+# The name is unknown when DuckDB parses the batch.
+statement ok
+CREATE VIEW prep_v AS SELECT i, SUM(i) AS MEASURE total FROM prep_data;
+PREPARE prep_implicit AS SELECT total FROM prep_v;
+
+statement ok
+PREPARE prep_total AS SELECT AGGREGATE(total) FROM prep_v;
+
+# An ordinary aggregate that aliases a measure name keeps its parameters.
+statement ok
+PREPARE prep_plain AS SELECT SUM(i) AS total FROM prep_data WHERE i = ? AND (? % 2 = 1);
+
+query I
+EXECUTE prep_plain(7, 3);
+----
+7
+
+query I
+EXECUTE prep_total;
+----
+7
+
+# Rebinding expanded SQL would still evaluate the permanent aggregate.
+statement ok
+CREATE TEMP VIEW prep_v(i, total) AS SELECT *, SUM(i * 6) AS MEASURE m FROM prep_data;
+
+query I
+EXECUTE prep_total;
+----
+42
+
+statement ok
+DROP VIEW prep_v;
+
+# This batch's TEMP definition disappears before the next execution.
+statement ok
+CREATE TEMP VIEW prep_v AS SELECT i, SUM(i * 6) AS MEASURE total FROM prep_data;
+PREPARE prep_batch AS SELECT AGGREGATE(total) FROM prep_v;
+
+query I
+EXECUTE prep_batch;
+----
+7
+
+statement ok
+CREATE OR REPLACE VIEW prep_v AS SELECT i, SUM(i * 2) AS MEASURE total FROM prep_data;
+
+query I
+EXECUTE prep_implicit;
+----
+14
+
+query I
+EXECUTE prep_total;
+----
+14
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE VIEW prep_v AS SELECT i, SUM(i * 3) AS MEASURE total FROM prep_data;
+
+statement ok
+PREPARE prep_private AS SELECT AGGREGATE(total) FROM prep_v;
+
+query I
+EXECUTE prep_total;
+----
+21
+
+statement ok
+ROLLBACK;
+
+query I
+EXECUTE prep_private;
+----
+14
+
+query I
+EXECUTE prep_total;
+----
+14
+
+statement ok
+DROP VIEW prep_v;
+
+statement ok
+ATTACH ':memory:' AS prep_store;
+
+statement ok
+SET yardstick_definition_table='prep_store.main.prep_a';
+
+statement ok
+CREATE VIEW prep_v AS SELECT i, SUM(i * 4) AS MEASURE total FROM prep_data;
+
+query I
+EXECUTE prep_total;
+----
+28
+
+statement ok
+PREPARE prep_stored AS SELECT AGGREGATE(total) FROM prep_v WHERE i = $1;
+
+# Reject DDL before the native binder can publish a TEMP overlay.
+statement error
+PREPARE prep_ddl AS CREATE TEMP VIEW prep_v(i, total) AS
+SELECT i, SUM(i * 3) AS MEASURE m FROM prep_data;
+----
+not a preparable statement
+
+query I
+EXECUTE prep_stored(7);
+----
+28
+
+# A legitimate PREPARE must see the batch-only shadow until PREPARE ends.
+# There is no permanent fallback, so EXECUTE must fail after cleanup.
+statement ok
+CREATE TEMP VIEW prep_batch_source AS SELECT i, SUM(i * 3) AS MEASURE total FROM prep_data;
+PREPARE prep_configured_batch AS SELECT AGGREGATE(total) FROM prep_batch_source;
+
+statement error
+EXECUTE prep_configured_batch;
+----
+prep_batch_source
+
+# AT parameters live in a modifier expression rather than the outer AST.
+statement ok
+PREPARE prep_at AS SELECT AGGREGATE(total) AT (WHERE i = $1) FROM prep_v;
+
+# The WHERE expression is repeated during expansion. Both copies must
+# reference the same original positional parameter.
+statement ok
+PREPARE prep_positional AS SELECT AGGREGATE(total) FROM prep_v
+WHERE i = ? AND '?' = /* ? */ ?;
+
+statement ok
+SET yardstick_definition_table='prep_store.main.prep_b';
+
+statement ok
+CREATE VIEW prep_v AS SELECT i, SUM(i * 5) AS MEASURE total FROM prep_data;
+
+query I
+EXECUTE prep_at(7);
+----
+35
+
+query I
+EXECUTE prep_positional(7, '?');
+----
+35
+
+query I
+EXECUTE prep_stored(7);
+----
+35
+
+statement ok
+CREATE TEMP VIEW prep_v(i, total) AS SELECT *, SUM(i * 6) AS MEASURE m FROM prep_data;
+
+query I
+EXECUTE prep_stored(7);
+----
+42
+
+statement ok
+RESET yardstick_definition_table;
+
+query I
+EXECUTE prep_stored(7);
+----
+42
+
+statement ok
+DROP VIEW prep_v;
+
+statement error
+EXECUTE prep_stored(7);
+----
+prep_v
+
+statement ok
+SET yardstick_definition_table='prep_store.main.prep_a';
+
+query I
+EXECUTE prep_stored(7);
+----
+28
+
+# The first execution pins the reader's snapshot. Another session's commit
+# must be visible only after the reader starts a fresh transaction.
+statement ok writer
+SET yardstick_definition_table='prep_store.main.prep_a';
+
+statement ok
+BEGIN;
+
+query I
+EXECUTE prep_stored(7);
+----
+28
+
+statement ok writer
+CREATE OR REPLACE VIEW prep_v AS SELECT i, SUM(i * 7) AS MEASURE total FROM prep_data;
+
+query I
+EXECUTE prep_stored(7);
+----
+28
+
+statement ok
+COMMIT;
+
+query I
+EXECUTE prep_stored(7);
+----
+49
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE VIEW prep_v AS SELECT i, SUM(i * 8) AS MEASURE total FROM prep_data;
+
+query I
+EXECUTE prep_stored(7);
+----
+56
+
+statement ok
+ROLLBACK;
+
+query I
+EXECUTE prep_stored(7);
+----
+49

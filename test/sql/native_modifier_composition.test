@@ -1,0 +1,106 @@
+# name: test/sql/native_modifier_composition.test
+# description: CURRENT and deferred dimension exclusions in composed AT contexts.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+# Each power of two identifies one fact in ModifierComposition.tla's row set.
+statement ok
+CREATE TABLE composition_facts(y INTEGER, r INTEGER, a INTEGER);
+
+statement ok
+INSERT INTO composition_facts VALUES
+    (0,0,1), (0,1,2), (0,NULL,4),
+    (1,0,8), (1,1,16), (1,NULL,32),
+    (NULL,0,64), (NULL,1,128), (NULL,NULL,256);
+
+statement ok
+CREATE VIEW composition_v AS
+SELECT y,r,SUM(a) AS MEASURE composition_sum FROM composition_facts;
+
+# Null-safe equality proves CURRENT in either direction. Losing this proof
+# selects the NULL group (448) instead of the y=1 group (56).
+statement ok
+SET enable_logging=true;
+
+statement ok
+SET warnings_as_errors=true;
+
+query I
+SELECT AGGREGATE(composition_sum) AT (SET y=CURRENT y)
+FROM composition_v WHERE y IS NOT DISTINCT FROM 1;
+----
+56
+
+statement ok
+SET warnings_as_errors=false;
+
+query II
+SELECT AGGREGATE(composition_sum) AT (WHERE y IS NOT DISTINCT FROM 1 SET y=CURRENT y),
+       AGGREGATE(composition_sum) AT (SET y=CURRENT y) AT (WHERE 1 IS NOT DISTINCT FROM y)
+FROM composition_v;
+----
+56	56
+
+query II
+SELECT AGGREGATE(composition_sum) AT (SET y=CURRENT y),
+       AGGREGATE(composition_sum) AT (VISIBLE SET y=CURRENT y)
+FROM composition_v WHERE CAST(1 AS INTEGER) IS NOT DISTINCT FROM y AND r IS NULL;
+----
+56	32
+
+# Inequality and comparisons to another dimension cannot prove a single value.
+query I
+SELECT AGGREGATE(composition_sum) AT (SET y=CURRENT y)
+FROM composition_v WHERE y IS DISTINCT FROM 1;
+----
+448
+
+query I
+SELECT AGGREGATE(composition_sum) AT (SET y=CURRENT y)
+FROM composition_v WHERE y IS NOT DISTINCT FROM r;
+----
+448
+
+query II
+SELECT AGGREGATE(composition_sum) AT (WHERE r IS DISTINCT FROM 1),
+       AGGREGATE(composition_sum) AT (WHERE r IS NOT DISTINCT FROM NULL)
+FROM composition_v;
+----
+365	292
+
+# Correlations retain NULL groups. After removing y, CURRENT has no proof
+# until another filter constrains it.
+query III
+SELECT y, AGGREGATE(composition_sum) AT (SET y=CURRENT y),
+       AGGREGATE(composition_sum) AT (ALL y SET y=CURRENT y)
+FROM composition_v GROUP BY y ORDER BY y NULLS LAST;
+----
+0	7	448
+1	56	448
+NULL	448	448
+
+# Chained clauses execute from the outside in. Swapping VISIBLE and ALL y
+# changes which proof survives, but the r=0 restriction remains in both.
+query II
+SELECT AGGREGATE(composition_sum) AT (SET y=CURRENT y) AT (ALL y VISIBLE) AT (SET y=NULL ALL SET y=1),
+       AGGREGATE(composition_sum) AT (SET y=CURRENT y) AT (VISIBLE ALL y) AT (SET y=NULL ALL SET y=1)
+FROM composition_v WHERE y=0 AND r=0;
+----
+1	64
+
+# Defer rejection until both exclusions and any reset have been applied.
+query II
+SELECT AGGREGATE(composition_sum) AT (SET y=CURRENT y ALL r) AT (VISIBLE SET r=1 ALL y),
+       AGGREGATE(composition_sum) AT (VISIBLE SET y=1 WHERE r IS NOT DISTINCT FROM 1 SET y=CURRENT y)
+FROM composition_v WHERE y=0 OR r=0;
+----
+448	128
+
+statement error
+SELECT * FROM yardstick($$SELECT AGGREGATE(composition_sum) AT (SET y=CURRENT y) AT (VISIBLE ALL y)
+FROM composition_v WHERE y=0 OR r=0$$);
+----
+mixed VISIBLE predicate

@@ -170,8 +170,10 @@ data is never copied or materialized.
 
 Definition writes update and verify that guard in the same transaction before
 changing a view. Competing writers can receive a transaction conflict and should
-retry in a fresh transaction. This works without requiring UNIQUE constraints
-from the attachment. Direct external edits to the table bypass this protection.
+retry in a fresh transaction. The attachment must provide atomic transactions,
+read its own writes, and prevent two transactions that update the same guard
+version from both committing. No UNIQUE constraint is required. Direct external
+edits to the table bypass this protection.
 
 An existing definitions table without a guard remains readable. Before writing,
 initialize its guard once with exclusive writer access:
@@ -204,7 +206,15 @@ Yardstick does not maintain a separate durable copy or a TTL cache. Simple queri
 that directly read native tables skip the definitions scan. Prepared semantic
 queries rebind so replacements and drops are visible on subsequent executions.
 
-`RESET yardstick_definition_table` restores the existing in-memory catalog behavior.
+`RESET yardstick_definition_table` returns to the in-memory catalog. Each native
+view version carries its own measure definitions for the lifetime of that
+database instance. Native views resolve their source tables when created, so
+changing `search_path` or switching databases leaves existing totals intact.
+Use a definitions table to keep measures across restarts.
+
+The `yardstick(sql)` table function accepts one SELECT and reads the caller's
+transaction, including temporary objects and uncommitted rows. Run DDL and
+writes directly on the connection.
 
 On DuckDB 1.5+, queries containing `AGGREGATE()` are automatically intercepted by the extension's parser override, so no special prefix is needed. On older versions, the `SEMANTIC` prefix is still supported as a fallback.
 
@@ -311,6 +321,9 @@ make test     # builds release and runs tests
 Use `make release` explicitly: plain `make` only builds the Rust library. To build another supported target, check out that ref in the `duckdb` submodule and use a fresh build directory.
 
 The extension will be at `build/release/extension/yardstick/yardstick.duckdb_extension`
+
+The [TLA+ models](formal/README.md) check catalog transactions, temporary view
+cleanup, prepared statement resolution, and modifier composition with TLC.
 
 ## Limitations
 

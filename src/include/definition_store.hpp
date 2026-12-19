@@ -39,6 +39,7 @@ public:
 bool RouteYardstickDefinitionStatements(const string &query, const ParserOptions &options);
 bool YardstickDefinitionParsingBypassed();
 bool YardstickDefinitionStoreConfigured(const ClientContext &context);
+bool NeedsYardstickBinding(ClientContext &context, const string &sql, const ParserOptions &options);
 unique_ptr<TableRef> YardstickDefinitionQueryRef(ClientContext &context, const string &sql,
                                                 const ParserOptions &options, ParserExtensionInfo *parser_info);
 void HandleAggregateWarnings(ClientContext &context, const string &warnings);
@@ -57,20 +58,32 @@ struct YardstickDefinitionParseData : ParserExtensionParseData {
 };
 
 void RegisterYardstickDefinitionStore(DBConfig &config);
+string QualifyNativeMeasureSources(ClientContext &context, const string &sql, const ParserOptions &options);
 BoundStatement BindYardstickDefinitionStatement(ClientContext &context, Binder &binder,
                                                 const YardstickDefinitionParseData &data,
-                                                ParserExtensionInfo *parser_info);
+                                                ParserExtensionInfo *parser_info, bool plan_only = false);
 // Preserve legacy behavior when another session enabled parser routing but
 // this session has no configured store.
 BoundStatement BindYardstickUnstoredStatement(ClientContext &context, Binder &binder,
-                                             const string &sql, const ParserOptions &options);
+                                             const string &sql, const ParserOptions &options, bool plan_only);
 
 // Supply a unique query-local measure key, retaining the SQL table alias.
 string YardstickStoredRelationName(const BaseTableRef &ref);
 
-class YardstickTemporaryDefinitionScope {
+// In-memory definitions live with the native view version. Import them into
+// Rust only for the duration of the binder resolving the reference.
+class NativeCatalogBinding {
 public:
-    virtual ~YardstickTemporaryDefinitionScope() = default;
+    explicit NativeCatalogBinding(ClientContext &context);
+    ~NativeCatalogBinding();
+    NativeCatalogBinding(const NativeCatalogBinding &) = delete;
+    NativeCatalogBinding &operator=(const NativeCatalogBinding &) = delete;
+private:
+    ClientContext *previous;
+    bool active;
 };
-unique_ptr<YardstickTemporaryDefinitionScope> EnterYardstickTemporaryDefinitions(ClientContext &context);
+bool HasCatalogReference(const string &sql);
+void AttachMeasureDefinition(BoundStatement &bound, const string &name);
+
+void QualifyPermanentViewReferences(ClientContext &context, SQLStatement &statement);
 } // namespace duckdb

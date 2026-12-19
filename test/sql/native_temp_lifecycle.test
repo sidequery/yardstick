@@ -1,0 +1,257 @@
+# name: test/sql/native_temp_lifecycle.test
+# description: Deferred TEMP shadows follow statement and transaction boundaries.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE temp_lifecycle_data AS SELECT 7 AS i;
+
+statement ok
+CREATE VIEW lifecycle_v(i, total) AS
+SELECT *, SUM(i) AS MEASURE m FROM temp_lifecycle_data;
+
+# Planning a TEMP shadow must not install its definition.
+statement ok
+EXPLAIN CREATE TEMP VIEW lifecycle_v(i, total) AS
+SELECT *, SUM(i * 9) AS MEASURE m FROM temp_lifecycle_data;
+
+query I
+SELECT AGGREGATE(total) FROM lifecycle_v;
+----
+7
+
+# ANALYZE executes the DDL, so its shadow must expire after its consumer.
+statement ok
+EXPLAIN ANALYZE CREATE TEMP VIEW lifecycle_v AS
+SELECT i, SUM(i * 9) AS MEASURE total FROM temp_lifecycle_data;
+CREATE TEMP TABLE explained_result AS SELECT AGGREGATE(total) AS n FROM lifecycle_v;
+
+query I
+SELECT n FROM explained_result;
+----
+63
+
+query I
+SELECT AGGREGATE(total) FROM lifecycle_v;
+----
+7
+
+# A configured store uses the same cleanup boundary for batch declarations.
+statement ok
+SET yardstick_definition_table='temp.main.temp_lifecycle_store';
+
+statement ok
+CREATE TEMP VIEW scoped_lifecycle AS
+SELECT i, SUM(i * 2) AS MEASURE total FROM temp_lifecycle_data;
+CREATE TEMP TABLE scoped_result AS SELECT AGGREGATE(total) AS n FROM scoped_lifecycle;
+
+query I
+SELECT n FROM scoped_result;
+----
+14
+
+query I
+SELECT count(*) FROM duckdb_views() WHERE view_name = 'scoped_lifecycle';
+----
+0
+
+statement ok
+RESET yardstick_definition_table;
+
+# Rows and metadata must follow the same shadow through rename and DROP.
+statement ok
+CREATE VIEW identity_shadow AS SELECT i, SUM(i) AS MEASURE total FROM temp_lifecycle_data;
+
+statement ok
+CREATE TEMP VIEW identity_shadow(i, total) AS
+SELECT i + 100, SUM(i * 3) AS MEASURE m FROM temp_lifecycle_data;
+
+query II
+SELECT min(i), AGGREGATE(total) FROM main.identity_shadow;
+----
+7	7
+
+query II
+SELECT min(i), AGGREGATE(total) FROM temp.main.identity_shadow;
+----
+107	21
+
+statement ok
+ALTER VIEW identity_shadow RENAME TO identity_renamed;
+
+query II
+SELECT min(i), AGGREGATE(total) FROM identity_renamed;
+----
+107	21
+
+query II
+SELECT min(i), AGGREGATE(total) FROM identity_shadow;
+----
+7	7
+
+statement ok
+ALTER VIEW identity_renamed RENAME TO identity_shadow;
+
+statement ok
+DROP VIEW main.identity_shadow;
+
+query II
+SELECT min(i), AGGREGATE(total) FROM identity_shadow;
+----
+107	21
+
+statement ok
+DROP VIEW identity_shadow;
+
+statement error
+SELECT * FROM identity_shadow;
+----
+identity_shadow
+
+statement ok
+SET allow_parser_override_extension = 'default';
+
+query I
+SELECT AGGREGATE(total) FROM lifecycle_v;
+----
+7
+
+statement ok
+SET allow_parser_override_extension = 'fallback';
+
+# A simple TEMP declaration shadows the session view that exists when it
+# runs, including a session view created earlier in the same submission.
+statement ok
+CREATE TEMP VIEW lifecycle_v(i, total) AS
+SELECT *, SUM(i * 2) AS MEASURE m FROM temp_lifecycle_data;
+CREATE OR REPLACE TEMP VIEW lifecycle_v AS
+SELECT i, SUM(i * 3) AS MEASURE total FROM temp_lifecycle_data;
+CREATE TEMP TABLE temp_lifecycle_first AS
+SELECT AGGREGATE(total) AS value FROM lifecycle_v;
+
+query I
+SELECT value FROM temp_lifecycle_first;
+----
+21
+
+query I
+SELECT AGGREGATE(total) FROM lifecycle_v;
+----
+14
+
+# A later header declaration replaces the batch view with a session view.
+statement ok
+CREATE OR REPLACE TEMP VIEW lifecycle_v AS
+SELECT i, SUM(i * 4) AS MEASURE total FROM temp_lifecycle_data;
+CREATE TEMP TABLE temp_lifecycle_second AS
+SELECT AGGREGATE(total) AS value FROM lifecycle_v;
+CREATE OR REPLACE TEMP VIEW lifecycle_v(i, total) AS
+SELECT i + 10, SUM(i * 5) AS MEASURE m FROM temp_lifecycle_data;
+
+query I
+SELECT value FROM temp_lifecycle_second;
+----
+28
+
+query II
+SELECT min(i), AGGREGATE(total) FROM lifecycle_v;
+----
+17	35
+
+# The producer committed in this batch. Rolling back a later replacement
+# keeps that producer's native columns and measure until the batch ends.
+statement ok
+BEGIN;
+CREATE OR REPLACE TEMP VIEW lifecycle_v AS
+SELECT i + 100 AS i, SUM(i * 6) AS MEASURE total FROM temp_lifecycle_data;
+COMMIT;
+BEGIN;
+CREATE OR REPLACE TEMP VIEW lifecycle_v AS
+SELECT i + 200 AS i, SUM(i * 7) AS MEASURE total FROM temp_lifecycle_data;
+ROLLBACK;
+CREATE TEMP TABLE temp_lifecycle_committed AS
+SELECT i, AGGREGATE(total) AS value FROM lifecycle_v;
+
+# Cleanup in BEGIN inherits the previous batch. An execution failure
+# invalidates this transaction. COMMIT rolls back, so cleanup must retry.
+statement ok
+BEGIN;
+
+query II
+SELECT * FROM temp_lifecycle_committed;
+----
+107	42
+
+statement ok
+CREATE OR REPLACE TEMP VIEW lifecycle_v AS
+SELECT i, SUM(i * 8) AS MEASURE total FROM temp_lifecycle_data;
+CREATE TEMP TABLE temp_lifecycle_aborted AS
+SELECT AGGREGATE(total) FROM lifecycle_v;
+
+statement error
+SELECT error('abort temp transaction');
+----
+abort temp transaction
+
+statement ok
+COMMIT;
+
+query II
+SELECT min(i), AGGREGATE(total) FROM lifecycle_v;
+----
+17	35
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name = 'temp_lifecycle_aborted';
+----
+0
+
+# Failed replacements cannot supersede a batch shadow's original metadata.
+statement error
+CREATE OR REPLACE TEMP VIEW lifecycle_v AS
+SELECT i, SUM(i * 9) AS MEASURE total FROM temp_lifecycle_data;
+CREATE TEMP TABLE temp_lifecycle_before_error AS
+SELECT AGGREGATE(total) FROM lifecycle_v;
+CREATE OR REPLACE TEMP VIEW lifecycle_v(i, total) AS
+SELECT missing_i, SUM(i) AS MEASURE m FROM temp_lifecycle_data;
+----
+missing_i
+
+query II
+SELECT min(i), AGGREGATE(total) FROM lifecycle_v;
+----
+17	35
+
+# Rollback after consumption must not bring a completed batch back into scope.
+statement ok
+BEGIN;
+CREATE OR REPLACE TEMP VIEW lifecycle_v AS
+SELECT i + 300 AS i, SUM(i * 10) AS MEASURE total FROM temp_lifecycle_data;
+COMMIT;
+BEGIN;
+CREATE TEMP TABLE temp_lifecycle_last AS
+SELECT AGGREGATE(total) AS value FROM lifecycle_v;
+
+query I
+SELECT value FROM temp_lifecycle_last;
+----
+70
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT min(i), AGGREGATE(total) FROM lifecycle_v;
+----
+17	35
+
+statement ok
+DROP VIEW lifecycle_v;
+
+query I
+SELECT AGGREGATE(total) FROM lifecycle_v;
+----
+7

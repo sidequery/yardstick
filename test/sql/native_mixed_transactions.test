@@ -1,0 +1,270 @@
+# name: test/sql/native_mixed_transactions.test
+# description: Measure metadata follows executed DDL across native statements and batches.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+CREATE TABLE mixed_sales AS SELECT 7 AS amount;
+
+statement ok
+CREATE VIEW mixed_v AS SELECT SUM(amount) AS MEASURE revenue FROM mixed_sales;
+
+# Both statements run on the caller's connection, even when the first
+# statement is a measure SELECT and the next one creates a TEMP table.
+statement ok
+SELECT AGGREGATE(revenue) FROM mixed_v;
+CREATE TEMP TABLE mixed_total AS SELECT AGGREGATE(revenue) AS x FROM mixed_v;
+
+query I
+SELECT AGGREGATE(revenue) FROM mixed_v CROSS JOIN mixed_total;
+----
+7
+
+# Direct table-function calls should observe uncommitted data as well.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO mixed_sales VALUES (8);
+
+query I
+SELECT * FROM yardstick('SELECT AGGREGATE(revenue) FROM mixed_v');
+----
+15
+
+statement ok
+ROLLBACK;
+
+# Neither overload may execute writes while the caller is only binding.
+statement error
+EXPLAIN SELECT * FROM yardstick('CREATE TABLE mixed_side_effect AS SELECT 1 AS i');
+----
+SELECT
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name = 'mixed_side_effect';
+----
+0
+
+statement ok
+BEGIN;
+
+statement error
+SELECT * FROM yardstick('INSERT INTO mixed_sales VALUES (8)', '');
+----
+SELECT
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT SUM(amount) FROM mixed_sales;
+----
+7
+
+# Parsing all statements must not publish a replacement that never runs.
+statement error
+SELECT * FROM mixed_missing;
+CREATE OR REPLACE VIEW mixed_v AS SELECT SUM(amount * 2) AS MEASURE revenue FROM mixed_sales;
+----
+mixed_missing
+
+query I other
+SELECT AGGREGATE(revenue) FROM mixed_v;
+----
+7
+
+# The first statement runs, but the new definition cannot bind.
+statement error
+SELECT 1;
+CREATE OR REPLACE VIEW mixed_v AS SELECT mixed_missing_key, SUM(amount * 3) AS MEASURE revenue FROM mixed_sales;
+----
+mixed_missing_key
+
+query I
+SELECT revenue FROM mixed_v;
+----
+7
+
+# An ignored declaration must preserve the original across both reads.
+query I
+CREATE VIEW IF NOT EXISTS mixed_v AS SELECT SUM(amount * 4) AS MEASURE revenue FROM mixed_sales;
+SEMANTIC SELECT AGGREGATE(revenue) FROM mixed_v;
+----
+7
+
+query I other
+SELECT revenue FROM mixed_v;
+----
+7
+
+# A committed replacement followed by a rollback in the same batch.
+query I
+CREATE OR REPLACE VIEW mixed_v AS SELECT SUM(amount * 5) AS MEASURE revenue FROM mixed_sales;
+BEGIN;
+CREATE OR REPLACE VIEW mixed_v AS SELECT SUM(amount * 6) AS MEASURE revenue FROM mixed_sales;
+CREATE TEMP TABLE mixed_snapshot AS SELECT revenue FROM mixed_v;
+ROLLBACK;
+SELECT AGGREGATE(revenue) FROM mixed_v;
+----
+35
+
+query I other
+SELECT revenue FROM mixed_v;
+----
+35
+
+# Each statement reads the catalog left by the preceding statement.
+statement ok
+CREATE OR REPLACE VIEW mixed_v AS SELECT SUM(amount * 2) AS MEASURE revenue FROM mixed_sales;
+CREATE TEMP TABLE mixed_between AS SELECT revenue FROM mixed_v;
+CREATE OR REPLACE VIEW mixed_v AS SELECT SUM(amount * 3) AS MEASURE revenue FROM mixed_sales;
+
+query I
+SELECT revenue FROM mixed_between;
+----
+14
+
+query I
+SELECT revenue FROM mixed_v;
+----
+21
+
+# A plain view with a former measure name has ordinary columns.
+statement ok
+DROP VIEW mixed_v;
+CREATE VIEW mixed_v AS SELECT 42 AS revenue;
+
+query I
+SELECT revenue FROM mixed_v;
+----
+42
+
+# A trailing comment after a semicolon is not another statement to bind.
+statement ok
+CREATE OR REPLACE VIEW mixed_v AS SELECT SUM(amount * 8) AS MEASURE revenue FROM mixed_sales; -- end
+
+statement ok
+BEGIN;
+
+query I
+SELECT revenue FROM mixed_v; /* end */
+----
+56
+
+statement ok
+COMMIT;
+
+# Rename an existing view without changing its definition.
+statement ok
+ALTER VIEW mixed_v RENAME TO mixed_renamed;
+
+query I
+SELECT revenue FROM mixed_renamed;
+----
+56
+
+query I other
+SELECT AGGREGATE(revenue) FROM mixed_renamed;
+----
+56
+
+# Native DDL can execute without invoking Yardstick's parser override.
+statement ok
+SET allow_parser_override_extension = 'default';
+
+statement ok
+CREATE OR REPLACE VIEW mixed_renamed AS SELECT 43 AS revenue;
+
+statement ok
+SET allow_parser_override_extension = 'fallback';
+
+query I
+SELECT revenue FROM mixed_renamed;
+----
+43
+
+# EXPLAIN ANALYZE executes its wrapped DDL even though the top-level
+# statement is not CREATE VIEW.
+statement ok
+CREATE VIEW mixed_explain AS SELECT SUM(amount) AS MEASURE revenue FROM mixed_sales;
+
+statement ok
+EXPLAIN CREATE OR REPLACE VIEW mixed_explain AS SELECT SUM(amount * 2) AS MEASURE revenue FROM mixed_sales;
+
+query I
+SELECT revenue FROM mixed_explain;
+----
+7
+
+statement ok
+EXPLAIN ANALYZE CREATE OR REPLACE VIEW mixed_explain AS SELECT SUM(amount * 3) AS MEASURE revenue FROM mixed_sales;
+
+query I
+SELECT revenue FROM mixed_explain;
+----
+21
+
+statement ok
+EXPLAIN ANALYZE CREATE OR REPLACE VIEW mixed_explain AS SELECT 57 AS revenue;
+
+query I
+SELECT revenue FROM mixed_explain;
+----
+57
+
+# The final identifier alone does not identify a catalog entry.
+statement ok
+CREATE SCHEMA mixed_alt;
+
+statement ok
+CREATE VIEW mixed_scope AS SELECT SUM(amount) AS MEASURE total FROM main.mixed_sales;
+
+statement ok
+DROP VIEW IF EXISTS mixed_alt.mixed_scope;
+
+query I
+SELECT AGGREGATE(total) FROM mixed_scope;
+----
+7
+
+statement ok
+CREATE VIEW mixed_alt.mixed_scope AS SELECT SUM(amount * 2) AS MEASURE total FROM main.mixed_sales;
+
+statement ok
+SET search_path = 'mixed_alt,main';
+
+query I
+SELECT AGGREGATE(total) FROM mixed_scope;
+----
+14
+
+query I
+SELECT AGGREGATE(total) FROM main.mixed_scope;
+----
+7
+
+statement ok
+RESET search_path;
+
+query I
+SELECT total FROM mixed_scope;
+----
+7
+
+statement ok
+ATTACH ':memory:' AS mixed_attached;
+
+statement ok
+CREATE VIEW mixed_attached.main.mixed_scope AS SELECT SUM(amount * 3) AS MEASURE total FROM main.mixed_sales;
+
+query I
+SELECT AGGREGATE(total) FROM mixed_attached.main.mixed_scope;
+----
+21
+
+query I
+SELECT AGGREGATE(total) FROM main.mixed_scope;
+----
+7

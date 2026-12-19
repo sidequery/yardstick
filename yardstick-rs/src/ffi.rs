@@ -212,6 +212,18 @@ pub extern "C" fn yardstick_pop_measure_view_namespace() {
     crate::sql::measures::pop_measure_view_namespace();
 }
 
+/// Copy the native view version's immutable metadata into this binding.
+#[no_mangle]
+pub extern "C" fn yardstick_import_measure_view(key: *const c_char, snapshot: *const c_void) {
+    if key.is_null() || snapshot.is_null() {
+        return;
+    }
+    let Ok(key) = (unsafe { CStr::from_ptr(key) }).to_str() else { return; };
+    if let Some(view) = unsafe { &*snapshot.cast::<Option<MeasureView>>() } {
+        crate::sql::measures::import_measure_view(key, view.clone());
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn yardstick_rename_measure_view(old_name: *const c_char, new_name: *const c_char) {
     if old_name.is_null() || new_name.is_null() {

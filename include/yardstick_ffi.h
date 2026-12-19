@@ -24,6 +24,9 @@ void yardstick_push_measure_view_namespace(void);
 void yardstick_pop_measure_view_namespace(void);
 void yardstick_rename_measure_view(const char* old_name, const char* new_name);
 
+/* Borrow a native catalog snapshot and copy its definition into this binding. */
+void yardstick_import_measure_view(const char* key, const void* snapshot);
+
 /* =============================================================================
  * AT Modifier Types (matches ContextModifier enum in Rust)
  * ============================================================================= */

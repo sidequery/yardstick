@@ -1,0 +1,84 @@
+# name: test/sql/catalog_source_resolution.test
+# description: Measure recomputation uses the sources resolved when the view was created.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+ATTACH ':memory:' AS source_origin;
+
+statement ok
+USE source_origin;
+
+statement ok
+CREATE TABLE source_f AS SELECT 7 AS i;
+
+statement ok
+CREATE VIEW source_v AS SELECT i, SUM(i) AS MEASURE total FROM source_f;
+
+statement ok
+CREATE VIEW source_nested AS
+SELECT i, SUM(i) AS MEASURE nested_total
+FROM (SELECT i FROM source_f) AS src;
+
+statement ok
+CREATE SCHEMA source_alt;
+
+statement ok
+CREATE TABLE source_alt.source_f AS SELECT 42 AS i;
+
+statement ok
+SET search_path='source_alt,main';
+
+query II
+SELECT MIN(i), AGGREGATE(total) FROM main.source_v;
+----
+7	7
+
+query II
+SELECT MIN(i), AGGREGATE(nested_total) FROM main.source_nested;
+----
+7	7
+
+# New views must resolve their sources using the active search path.
+statement ok
+CREATE VIEW source_alt.source_other AS SELECT i, SUM(i) AS MEASURE other_total FROM source_f;
+
+statement ok
+USE source_origin;
+
+query II
+SELECT MIN(i), AGGREGATE(other_total) FROM source_alt.source_other;
+----
+42	42
+
+statement ok
+ATTACH ':memory:' AS source_db;
+
+statement ok
+CREATE TABLE source_db.main.source_f AS SELECT 99 AS i;
+
+statement ok
+USE source_db;
+
+query II
+SELECT MIN(i), AGGREGATE(total) FROM source_origin.main.source_v;
+----
+7	7
+
+statement ok
+USE source_origin;
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+statement ok
+CREATE TEMP VIEW source_header(value, header_total) AS
+SELECT *, SUM(i) AS MEASURE m FROM source_f;
+
+statement ok
+SET search_path='source_alt,main';
+
+query II
+SELECT MIN(value), AGGREGATE(header_total) FROM source_header;
+----
+7	7

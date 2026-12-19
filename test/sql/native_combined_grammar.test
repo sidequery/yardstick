@@ -34,6 +34,32 @@ SELECT yardstick_test_year!();
 ----
 2023
 
+# Compatibility lowering must keep the new definition private while the
+# caller's selected grammar excludes Yardstick.
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE VIEW combined_plain_v AS SELECT SUM(amount * 2) AS MEASURE revenue FROM combined_sales;
+
+query I
+SELECT AGGREGATE(revenue) FROM combined_plain_v;
+----
+650
+
+query I isolated_connection
+SELECT AGGREGATE(revenue) FROM combined_plain_v;
+----
+325
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT AGGREGATE(revenue) FROM combined_plain_v;
+----
+325
+
 statement ok
 SET active_grammar_extensions=['yardstick', 'yardstick_test_grammar'];
 
@@ -49,7 +75,7 @@ SELECT year, SUM(amount + yardstick_test_year!() - 2023) AS/* native */MEASURE r
 FROM combined_sales;
 
 # AT's predicate retains the grammar-only expression through Rust lowering,
-# wrapper parsing, and the private execution connection used by yardstick().
+# wrapper parsing and the direct yardstick() table function.
 query IR
 SELECT yardstick_test_year!(), AGGREGATE(revenue) AT (WHERE year = yardstick_test_year!()) FROM combined_sales_v;
 ----

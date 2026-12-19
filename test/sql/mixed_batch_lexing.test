@@ -1,0 +1,50 @@
+# name: test/sql/mixed_batch_lexing.test
+# description: DuckDB statement boundaries survive deferred measure binding.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+CREATE TABLE lexing_data AS SELECT 7 AS amount;
+
+statement ok
+CREATE VIEW lexing_v AS SELECT SUM(amount) AS MEASURE total FROM lexing_data;
+
+statement ok
+SET allow_parser_override_extension = 'strict';
+
+query I
+CREATE TEMP TABLE lexing_first AS SELECT AGGREGATE(total) AS n FROM lexing_v;
+SELECT 2 /* nested /* inside */ ; */ ;
+----
+2
+
+query I
+/* outer /* inner */ ; */ SEMANTIC SELECT n FROM lexing_first;
+----
+7
+
+# A quote escaped with a backslash does not end an E string. In a regular
+# string two single quotes escape a quote, as do two double quotes in a name.
+query TTT
+CREATE TEMP TABLE lexing_second AS SELECT AGGREGATE(total) AS n FROM lexing_v;
+SELECT E'it\'s; intact', 'it''s; intact', "a"";b" FROM (SELECT 'ok' AS "a"";b");
+----
+it's; intact	it's; intact	ok
+
+# A dollar sign inside an unquoted identifier does not open a dollar string.
+# Preserve multibyte text and terminate only at the matching dollar tag.
+query I
+CREATE TEMP TABLE lexing_notes AS
+SELECT $tag$café; $$; ' ;$tag$ AS note, $$one;two$$ AS other, 1 AS a$tag$b;
+SELECT AGGREGATE(total) FROM lexing_v;
+----
+7
+
+query TTI
+SELECT note, other, a$tag$b FROM lexing_notes;
+----
+café; $$; ' ;	one;two	1
+
+statement ok
+SET allow_parser_override_extension = 'fallback';

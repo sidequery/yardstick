@@ -172,6 +172,15 @@ fn write_measure_view(name: &str, view: Option<MeasureView>) {
     }
 }
 
+pub(crate) fn import_measure_view(key: &str, mut view: MeasureView) {
+    view.view_name = key.to_owned();
+    MEASURE_VIEW_NAMESPACES.with(|stack| {
+        if let Some(views) = stack.borrow_mut().last_mut() {
+            views.insert(key.to_owned(), view);
+        }
+    });
+}
+
 const DEFAULT_CONTEXT_MARKER: &str = "/*YARDSTICK_DEFAULT*/";
 
 /// Result from processing CREATE VIEW with AS MEASURE
@@ -605,14 +614,11 @@ pub fn has_implicit_measure_refs(sql: &str) -> bool {
 }
 
 fn has_implicit_query_refs(sql: &str) -> bool {
-    let known_measures = known_measure_names();
-    if known_measures.is_empty() {
-        return false;
-    }
-
+    // Parsing resolves native table references in the caller's snapshot.
+    // A new binding can have an empty namespace until this lookup.
     let info = match parser_ffi::parse_select(sql) {
         Ok(info) => info,
-        Err(_) => return has_implicit_measure_refs_fallback(sql, &known_measures),
+        Err(_) => return has_implicit_measure_refs_fallback(sql, &known_measure_names()),
     };
 
     let (by_qualifier, any_measure) = measure_columns_for_query_tables(&info);
@@ -2810,7 +2816,13 @@ fn top_level_parenthesized_insert_query_body_range(sql: &str) -> Option<(usize, 
     }
 
     let mut idx = insert_pos + "INSERT".len();
+    // A scalar subquery in an unparenthesized SELECT is an expression,
+    // even when it is the first parenthesis after the target columns.
+    let source = find_first_top_level_keyword(sql, idx, &["SELECT", "WITH", "VALUES"]);
     while let Some(open_pos) = find_top_level_open_paren(sql, idx) {
+        if source.is_some_and(|start| start < open_pos) {
+            return None;
+        }
         let close_pos = find_matching_paren_sql(sql, open_pos)?;
         let body_start = skip_ws_and_comments(sql, open_pos + 1);
         if matches_keyword_at(&upper, body_start, "SELECT")
@@ -4602,13 +4614,18 @@ fn qualify_where_for_inner_with_dimensions(
         if c.is_alphabetic() || c == '_' || c == '"' {
             let quoted = c == '"';
             let ident = consume_where_identifier(c, &mut chars);
+            // A named parameter is a value even if its name is also a dimension.
+            if result.ends_with('$') {
+                result.push_str(&ident);
+                continue;
+            }
             let next = chars.clone().find(|ch| !ch.is_whitespace());
             let already_qualified = previous_was_dot || next == Some('.');
             let is_function = next == Some('(');
 
             let keywords = [
                 "AND", "OR", "NOT", "IN", "IS", "AS", "NULL", "TRUE", "FALSE", "LIKE", "BETWEEN",
-                "EXISTS", "CASE", "WHEN", "THEN", "ELSE", "END",
+                "EXISTS", "CASE", "WHEN", "THEN", "ELSE", "END", "DISTINCT", "FROM",
             ];
             let is_keyword = !quoted && keywords.iter().any(|kw| kw.eq_ignore_ascii_case(&ident));
             let is_type_context = previous_was_as || result.trim_end().ends_with("::");
@@ -6272,9 +6289,13 @@ fn context_equality_value(predicate: &str, dimension: &str, outer_alias: Option<
         return context_equality_value(&predicate[..position], dimension, outer_alias)
             .or_else(|| context_equality_value(&predicate[position + "AND".len()..], dimension, outer_alias));
     }
-    let position = find_top_level_keyword(predicate, "=", 0)?;
+    // DuckDB's rendered expression uses canonical spacing for both equality
+    // operators. The native proof below still requires a constant operand.
+    let (position, operator) = ["=", "IS NOT DISTINCT FROM"].into_iter().find_map(|operator| {
+        find_top_level_keyword(predicate, operator, 0).map(|position| (position, operator))
+    })?;
     let left = predicate[..position].trim();
-    let right = predicate[position + 1..].trim();
+    let right = predicate[position + operator.len()..].trim();
     for (candidate, value) in [(left, right), (right, left)] {
         let Some((qualifier, _)) = parse_simple_measure_ref(candidate) else { continue };
         let qualifier_matches = qualifier.as_deref().is_none_or(|qualifier| {
@@ -6871,6 +6892,7 @@ fn is_warning_identifier_keyword(ident: &str) -> bool {
         "LIKE",
         "BETWEEN",
         "EXISTS",
+        "DISTINCT",
         "FROM",
         "CASE",
         "WHEN",
@@ -8606,7 +8628,11 @@ fn expand_aggregate_query_impl(sql: &str, native_scope: bool) -> AggregateExpand
     // If no GROUP BY, add explicit GROUP BY with dimension columns from original SQL
     // (GROUP BY ALL doesn't work reliably with scalar subqueries mixed with aggregates)
     let has_group_by = if native_scope {
-        parser_ffi::parse_select(&result_sql).map(|info| info.has_group_by).unwrap_or(false)
+        // A binding probe can fail on a missing input or on an intermediate
+        // grouping marker. Never append a second GROUP BY in that case.
+        parser_ffi::parse_select(&join_context_sql)
+            .map(|info| info.has_group_by)
+            .unwrap_or_else(|_| has_top_level_group_by(&join_context_sql))
     } else {
         has_top_level_group_by(aggregate_context_sql(&result_sql))
     };
@@ -10010,6 +10036,14 @@ FROM orders"#;
 
         assert!(context_sql.trim_start().starts_with("SELECT region"));
         assert!(warning.contains("year"));
+    }
+
+    #[test]
+    fn insert_keeps_outer_grouping_after_scalar_measure_expansion() {
+        let sql = "INSERT INTO dst (region, total) SELECT region, (SELECT SUM(x) FROM facts) \
+                   FROM sales_v GROUP BY region";
+        assert!(has_top_level_group_by(aggregate_context_sql(sql)));
+        assert_eq!(extract_group_by_columns(aggregate_context_sql(sql)), vec!["region"]);
     }
 
     #[test]
@@ -11724,6 +11758,15 @@ GROUP BY s.year";
         assert_eq!(
             strip_at_where_qualifiers(r#"schema."function" (t."year") = 't.year''s' AND t."year"::schema.my_type = 1"#),
             r#"schema."function" ("year") = 't.year''s' AND "year"::schema.my_type = 1"#
+        );
+    }
+
+    #[test]
+    fn test_at_where_preserves_named_parameters() {
+        let dimensions = HashMap::from([("year".to_string(), "sale_year".to_string())]);
+        assert_eq!(
+            qualify_where_for_inner_with_dimensions("year = $year AND i = $input_value", &dimensions),
+            "(_inner.sale_year) = $year AND _inner.i = $input_value"
         );
     }
 

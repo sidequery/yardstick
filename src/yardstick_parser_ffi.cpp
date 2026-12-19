@@ -14,9 +14,11 @@
 #include "aggregate_decorations.hpp"
 #include "measure_windows.hpp"
 #include "definition_store.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
 #if YARDSTICK_GRAMMAR_EXTENSION
 #include "duckdb/parser/peg/compiled_grammar.hpp"
-#include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/tableref/list.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
@@ -1319,7 +1321,8 @@ bool CurrentEqualityProof(const ParsedExpression &predicate, const ColumnRefExpr
         }
         return false;
     }
-    if (predicate.GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+    if (predicate.GetExpressionType() != ExpressionType::COMPARE_EQUAL &&
+        predicate.GetExpressionType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
         return false;
     }
     auto &comparison = predicate.Cast<ComparisonExpression>();
@@ -1674,6 +1677,18 @@ static std::unordered_set<string> SelectInputColumns(SelectNode &select) {
     layout.qualify.reset();
     layout.modifiers.clear();
     layout.aggregate_handling = AggregateHandling::STANDARD_HANDLING;
+    // The probe only needs the input names. ON can still contain semantic
+    // expressions or grouping markers that are removed after this probe.
+    std::function<void(TableRef &)> simplify_join = [&](TableRef &ref) {
+        if (ref.type != TableReferenceType::JOIN) return;
+        auto &join = ref.Cast<JoinRef>();
+        simplify_join(*join.left);
+        simplify_join(*join.right);
+        if (join.condition && join.ref_type == JoinRefType::REGULAR) {
+            join.condition = ConstantExpression::FromValue(Value::BOOLEAN(true));
+        }
+    };
+    simplify_join(*layout.from_table);
     auto bound = BindNativeYardstickProbe(*probe);
     for (auto &name : bound.names) names.insert(StringUtil::Lower(name.GetIdentifierName()));
     return names;
@@ -1935,6 +1950,13 @@ extern "C" YardstickSelectInfo* yardstick_parse_select(const char* sql) {
                 }
             }
         }
+#else
+        if (stmt->type == StatementType::INSERT_STATEMENT) {
+            select_stmt = stmt->Cast<InsertStatement>().select_statement.get();
+        } else if (stmt->type == StatementType::CREATE_STATEMENT) {
+            auto &create = *stmt->Cast<CreateStatement>().info;
+            if (create.type == CatalogType::TABLE_ENTRY) select_stmt = create.Cast<CreateTableInfo>().query.get();
+        }
 #endif
         if (!select_stmt) {
             if (result->native_parsed) {
@@ -2064,6 +2086,14 @@ extern "C" YardstickSelectInfo* yardstick_parse_select(const char* sql) {
             YardstickSelectItem item {};
             item.expression_sql = safe_strdup(expr->ToString());
             item.alias = expr->HasAlias() ? safe_strdup(YsName(expr->GetAlias())) : nullptr;
+#if !YARDSTICK_GRAMMAR_EXTENSION
+            // Keep the input name when CTAS materializes an implicit measure.
+            if (!item.alias && stmt->type == StatementType::CREATE_STATEMENT &&
+                expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+                auto &column = expr->Cast<ColumnRefExpression>().GetColumnName();
+                item.alias = safe_strdup("\"" + StringUtil::Replace(column, "\"", "\"\"") + "\"");
+            }
+#endif
 
             optional_idx query_location = expr->GetQueryLocation();
             if (query_location.IsValid()) {

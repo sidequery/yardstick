@@ -197,6 +197,14 @@ SELECT region, AGGREGATE(revenue) FROM review_alias_filtered GROUP BY region;
 ----
 is read through review_alias_filtered, which does not define it
 
+statement ok
+CREATE VIEW review_alias_indirect AS SELECT * FROM review_alias_filtered;
+
+statement error
+SELECT region, AGGREGATE(revenue) FROM review_alias_indirect GROUP BY region;
+----
+is read through review_alias_indirect, which does not define it
+
 statement error
 SELECT region, AGGREGATE(revenue) FROM (SELECT * FROM review_alias_v WHERE amount > 15) GROUP BY region;
 ----

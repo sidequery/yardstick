@@ -33,8 +33,8 @@ class DefinitionStoreTests(unittest.TestCase):
         self.addCleanup(self.scratch.cleanup)
         self.store = Path(self.scratch.name) / "definitions.duckdb"
 
-    def run_sql(self, sql, *, readonly=False, ducklake=False, expect_error=False):
-        args = [self.cli, "-unsigned", "-batch", "-csv", "-noheader", "-init", os.devnull]
+    def run_sql(self, sql, *, readonly=False, ducklake=False, disable_inlining=False, expect_error=False, header=False):
+        args = [self.cli, "-unsigned", "-batch", "-csv", "-header" if header else "-noheader", "-init", os.devnull]
         args += ["-cmd", f"LOAD {sql_string(self.extension)}"]
         if ducklake:
             extension = os.environ.get("YARDSTICK_DUCKLAKE_EXTENSION")
@@ -45,6 +45,8 @@ class DefinitionStoreTests(unittest.TestCase):
         attach = f"ATTACH {sql_string(path)} AS store"
         if readonly:
             attach += " (READ_ONLY)"
+        elif disable_inlining:
+            attach += " (DATA_INLINING_ROW_LIMIT 0)"
         args += ["-cmd", attach, "-c", sql]
         environment = os.environ.copy()
         environment.pop("CODEX_CI", None)  # Keep the CLI's ordinary CSV output.
@@ -93,6 +95,23 @@ class DefinitionStoreTests(unittest.TestCase):
         )
         self.assertIn("sales_v", error)
 
+    def test_unrelated_measure_keeps_duplicate_output_names(self):
+        rows = self.run_sql(
+            "create table facts as select 7 as i;"
+            "create view metrics as select sum(i) as measure total from facts;"
+            "select 1 as total, 2 as total from facts;",
+            header=True,
+        )
+        self.assertEqual(rows, [["total", "total"], ["1", "2"]])
+        rows = self.run_sql(
+            "create table facts as select 7 as i;"
+            "set yardstick_definition_table='temp.main.defs';"
+            "prepare duplicate_names as select $1::integer as i, i as i from facts;"
+            "execute duplicate_names(1);",
+            header=True,
+        )
+        self.assertEqual(rows, [["i", "i"], ["1", "7"]])
+
     def test_native_queries_do_not_scan_definitions(self):
         # A scan would fail on the missing definition columns. Native-table and
         # constant queries should not touch this deliberately unrelated table.
@@ -101,9 +120,11 @@ class DefinitionStoreTests(unittest.TestCase):
             "insert into store.main.unrelated values (41);"
             "set yardstick_definition_table='store.main.unrelated';"
             "select value + 1 from store.main.unrelated;"
+            "prepare ordinary as select value + $1 from store.main.unrelated;"
+            "execute ordinary(2);"
             "select 7;"
         )
-        self.assertEqual(rows, [["42"], ["7"]])
+        self.assertEqual(rows, [["42"], ["43"], ["7"]])
 
     def test_explain_does_not_create_a_second_definition(self):
         self.create_sales_view()
@@ -246,6 +267,31 @@ class DefinitionStoreTests(unittest.TestCase):
         # The definition must retain its original source, which belonged to
         # the previous in-memory database, rather than silently reading 99.
         self.assertIn("original", rows)
+
+    def test_ducklake_file_backed_definition_writes(self):
+        # Even tiny writes must flush a file, which uses DuckDB's native
+        # appender for metadata while the definition store is configured.
+        self.run_sql(
+            "set yardstick_definition_table='store.main.definitions';"
+            "create table store.main.sales as select 7 as amount;"
+            "begin;"
+            "create view sales_v as select sum(amount) as measure revenue from store.main.sales;"
+            "create or replace view sales_v as "
+            "select sum(amount * 2) as measure revenue from store.main.sales;"
+            "commit;",
+            ducklake=True,
+            disable_inlining=True,
+        )
+        rows = self.run_sql(
+            "set yardstick_definition_table='store.main.definitions';"
+            "select aggregate(revenue) from sales_v;"
+            "select count(*) from store.main.definitions where view_name='sales_v';"
+            "begin; drop view sales_v; rollback;"
+            "select aggregate(revenue) from sales_v;",
+            ducklake=True,
+            disable_inlining=True,
+        )
+        self.assertEqual(rows, [["14"], ["1"], ["14"]])
 
     def test_ducklake_lifecycle_and_reopen(self):
         self.create_sales_view(ducklake=True)
