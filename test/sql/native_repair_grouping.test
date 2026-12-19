@@ -87,6 +87,39 @@ SELECT sum(y) FROM grouping_metrics;
 ----
 5
 
+# R36. Lowering a batch TEMP view to a projection must still restore a
+# preexisting session view after the last consumer.
+statement ok
+CREATE TEMP VIEW temp_metrics(y,revenue) AS
+SELECT y,sum(a)*9 AS MEASURE revenue FROM grouping_facts;
+
+statement ok
+CREATE OR REPLACE TEMP VIEW temp_metrics AS
+SELECT * FROM (SELECT y,sum(a) AS MEASURE revenue FROM grouping_facts);
+CREATE TEMP TABLE consumed AS SELECT y,aggregate(revenue) AS revenue FROM temp_metrics;
+
+query II rowsort
+SELECT * FROM consumed;
+----
+1	37
+2	50
+
+query II rowsort
+SELECT * FROM temp_metrics;
+----
+1	333
+2	450
+
+statement ok
+CREATE TEMP VIEW ephemeral AS
+SELECT * FROM (SELECT y,sum(a) AS MEASURE revenue FROM grouping_facts);
+CREATE TEMP TABLE consumed_again AS SELECT aggregate(revenue) AS revenue FROM ephemeral;
+
+query I
+SELECT count(*) FROM duckdb_views() WHERE view_name='ephemeral';
+----
+0
+
 # R13. A base qualifier belongs to the defining scope. A struct field
 # belongs to the column, even when its name matches a measure.
 statement ok

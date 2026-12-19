@@ -1,0 +1,201 @@
+# name: test/sql/native_fifth_temporary.test
+# description: Follow TEMP sources through nested bindings before allowing any writes.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table f as select * from (values(1,10),(1,20),(2,40)) t(y,x);
+
+statement ok
+set allow_parser_override_extension='strict';
+
+# V16. Sibling CTEs resolve in their defining scope. Ignore an unused CTE shadowed by a local.
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest1 as select aggregate(rev) as total from tmp;
+with c as (select * from tmp),p as (select * from c) select rev from p;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest2 as select aggregate(rev) as total from tmp;
+with c as (select * from tmp),p as (select * from c) select aggregate(rev) from p;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table accepted1 as with c as (select * from tmp),p as (select * from c) select rev from p;
+
+query I
+select * from accepted1;
+----
+70
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest_shadow as with c as (select * from tmp),
+p as (with c as (select 1 rev) select rev from c) select rev from p;
+----
+TEMPORARY AS MEASURE views must be used
+
+# A materializing consumer can read the view in either term of a recursive CTE.
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table accepted_seed as with recursive c(n,r) as (
+    select 1,aggregate(rev) from tmp union all select n+1,r from c where n<2
+) select * from c;
+
+query II rowsort
+select * from accepted_seed;
+----
+1	70
+2	70
+
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table accepted_arm as with recursive c(n,r) as (
+    select 1,0 union all select n+1,(select aggregate(rev) from tmp) from c where n<2
+) select * from c;
+
+query II rowsort
+select * from accepted_arm;
+----
+1	0
+2	70
+
+# The working table shadows the TEMP view only in the recursive term.
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table accepted_shadow as with recursive tmp(n,r) as (
+    select 1,aggregate(rev) from tmp union all select n+1,r from tmp where n<2
+) select * from tmp;
+
+query II rowsort
+select * from accepted_shadow;
+----
+1	70
+2	70
+
+# The final UNION arm is recursive even with parentheses and multiple seeds.
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table accepted_multi as with recursive tmp(n,r) as ((
+    select 3,0 union all select 1,aggregate(rev) from tmp union all select n+1,r from tmp where n<2
+)) select * from tmp;
+
+query II rowsort
+select * from accepted_multi;
+----
+1	70
+2	70
+3	0
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest_self as with recursive tmp(n,rev) as (
+    select 1,0 union all select n+1,rev+1 from tmp where n<2
+) select * from tmp;
+----
+TEMPORARY AS MEASURE views must be used
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest_recursive as select aggregate(rev) as total from tmp;
+with recursive c(n,r) as (
+    select 1,aggregate(rev) from tmp union all select n+1,r from c where n<2
+) select * from c;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+# V17. The enclosing query sees the alias of the completed join.
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest3 as select aggregate(rev) as total from tmp;
+select j.rev from (tmp join (values (1)) d(y) using(y)) j;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest4 as select aggregate(rev) as total from tmp;
+select aggregate(j.rev) from ((values (1)) d(y) join tmp using(y)) j;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table accepted2 as select j.rev from (tmp join (values (1)) d(y) using(y)) j;
+
+query I
+select * from accepted2;
+----
+70
+
+# V18. Literal sources are expanded before classification. Saved definitions may outlive tmp.
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest5 as select aggregate(rev) as total from tmp;
+select rev from query_table('tmp');
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest6 as select aggregate(rev) as total from tmp;
+select * from query('select aggregate(rev) from tmp');
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest7 as select aggregate(rev) as total from tmp;
+create temp view relay as select * from tmp; select rev from relay;
+----
+cannot retain a batch-local TEMPORARY AS MEASURE view
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest8 as select aggregate(rev) as total from tmp;
+create macro relay() as table select * from tmp; select rev from relay();
+----
+cannot retain a batch-local TEMPORARY AS MEASURE view
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest9 as select aggregate(rev) as total from tmp;
+create macro relay() as (select aggregate(rev) from tmp); select relay();
+----
+cannot retain a batch-local TEMPORARY AS MEASURE view
+
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table accepted3 as select rev from query_table('tmp');
+
+query I
+select * from accepted3;
+----
+70
+
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table accepted4 as select * from query('select aggregate(rev) from tmp');
+
+query I
+select * from accepted4;
+----
+70
+
+query I
+select count(*) from duckdb_tables() where table_name like 'dest%';
+----
+0
+
+query I
+select count(*) from duckdb_views() where view_name in ('tmp','relay');
+----
+0

@@ -1,0 +1,98 @@
+# name: test/sql/native_second_temporary.test
+# description: TEMP consumers see the names and positions exposed by the binding.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table temp_input as select * from (values(1,10),(1,20),(2,40)) t(y,amount);
+
+# S07. Validate a regex against the renamed measure, even after a valid CTAS.
+statement error
+create temp view tmp as select y,sum(amount) as measure rev from temp_input;
+create table temp_leaked as select * from tmp;
+select columns('^r$') from tmp x(yr,r);
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views cannot be returned directly|Parser Error).*
+
+query I
+select count(*) from duckdb_tables() where table_name='temp_leaked';
+----
+0
+
+statement error
+create temp view tmp as select y,sum(amount) as measure rev from temp_input;
+create table temp_no_measure as select * exclude(r) from tmp x(yr,r);
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views must be used|Parser Error).*
+
+statement ok
+create temp view tmp as select y,sum(amount) as measure rev from temp_input;
+create table temp_renamed as select columns('^r$') from tmp x(yr,r);
+
+query I
+select r from temp_renamed;
+----
+70
+
+statement ok
+create temp view tmp as select y,r from (select y,sum(amount) as measure r from temp_input) v;
+create table temp_nested as select * from tmp;
+
+query II rowsort
+select * from temp_nested;
+----
+1	30
+2	40
+
+query I
+select count(*) from duckdb_views() where view_name='tmp';
+----
+0
+
+statement ok
+create temp view tmp as select y,sum(amount) as measure rev from temp_input;
+create table temp_explicit as select z+1 as total from tmp a(b,z);
+
+query I
+select total from temp_explicit;
+----
+71
+
+statement error
+create temp view tmp as select y,sum(amount) as measure rev from temp_input;
+create table temp_escaped as select * from tmp;
+select z from tmp a(b,z);
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views cannot be returned directly|Parser Error).*
+
+statement ok
+create temp view tmp as select y,sum(amount) as measure rev from temp_input;
+create table temp_forwarded as select * from (select * from tmp);
+
+query II rowsort
+select * from temp_forwarded;
+----
+1	30
+2	40
+
+statement error
+create temp view tmp as select y,sum(amount) as measure rev from temp_input;
+create table temp_before_cte as select * from tmp;
+with q as (select * from tmp) select * from q;
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views cannot be returned directly|Parser Error).*
+
+statement error
+create temp view tmp as select y,sum(amount) as measure rev from temp_input;
+create table temp_before_from as select * from tmp;
+from tmp select *;
+----
+<REGEX>:.*(TEMPORARY AS MEASURE views cannot be returned directly|Parser Error).*
+
+query I
+select count(*) from duckdb_tables() where table_name in ('temp_before_cte','temp_before_from','temp_escaped');
+----
+0

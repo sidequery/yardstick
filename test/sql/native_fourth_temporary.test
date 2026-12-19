@@ -1,0 +1,162 @@
+# name: test/sql/native_fourth_temporary.test
+# description: TEMP dependencies retain their lexical bindings and DDL lifetime.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table f as select * from (values (1,10),(1,20),(2,40)) t(y,x);
+
+statement ok
+set allow_parser_override_extension='strict';
+
+# F18. Track outer references beyond the immediate child and distinguish local names.
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest0 as select y,aggregate(rev) as value from tmp;
+select (select rev from (values(1)) q(x)) from tmp;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest1 as select y,aggregate(rev) as value from tmp;
+select (select (select tmp.rev)) from tmp;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest2 as select y,aggregate(rev) as value from tmp;
+select y from tmp where exists(select 1 from (values(1)) q(x) where rev>10);
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+# F19. Follow ALTER VIEW before allowing any writes.
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest3 as select y,aggregate(rev) as value from tmp;
+alter view tmp rename to other;
+select aggregate(rev) from other;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+# F20. Visit DISTINCT ON, grouping keys and selectors.
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest4 as select y,aggregate(rev) as value from tmp;
+select distinct on(rev) y from tmp order by y;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest5 as select y,aggregate(rev) as value from tmp;
+select columns(['rev']) from tmp;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest6 as select y,aggregate(rev) as value from tmp;
+select columns(lambda c:c='rev') from tmp;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest7 as select y,aggregate(rev) as value from tmp;
+select * not like 'y' from tmp;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest8 as select y,aggregate(rev) as value from tmp;
+select y from tmp group by y,rev;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest9 as select y,aggregate(rev) as value from tmp;
+select tmp.y from tmp join (select 30 k) d on tmp.rev=d.k;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
+statement ok
+create sequence selector_seq;
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest10 as select y,aggregate(rev) as value from tmp;
+select columns(lambda c:nextval('selector_seq')>0) from tmp;
+----
+TEMP batch COLUMNS selector must be repeatable
+
+query I
+select nextval('selector_seq');
+----
+1
+
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table captured as select (select rev from (values (1)) q(x)) as total from tmp;
+
+query I
+select total from captured;
+----
+70
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest_local as select (select rev from (values(1)) q(rev)) as total from tmp;
+----
+TEMPORARY AS MEASURE views must be used
+
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+alter view tmp rename to renamed;
+create table after_rename as select aggregate(rev) as total from renamed;
+
+query I
+select total from after_rename;
+----
+70
+
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table selected as select columns(['rev']) from tmp;
+
+query I
+select rev from selected;
+----
+70
+
+# F21. A lambda parameter is local. A free reference still consumes the measure.
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest_lambda as select y,list_transform([1],lambda rev:rev+1) as z from tmp;
+----
+TEMPORARY AS MEASURE views must be used
+
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table cap_lambda as select list_transform([1],lambda x:rev+x) as z from tmp;
+
+query T
+select z from cap_lambda;
+----
+[71]
+
+query I
+select count(*) from duckdb_tables() where table_name like 'dest%';
+----
+0
+
+query I
+select count(*) from duckdb_views() where view_name in ('tmp','renamed','other');
+----
+0

@@ -72,7 +72,18 @@ struct YardstickParserExtension : public ParserExtension {
 };
 
 // Pointer identity links statements belonging to the same temporary scope.
-struct YardstickTemporaryBatch {};
+struct YardstickTemporaryBatch {
+    struct Consumer {
+        string sql;
+        string binding; // Current name of the declaration after any ALTERs.
+    };
+    // Stars and correlated expressions may need the originating binder.
+    struct PendingUse {
+        string declaration;
+        vector<Consumer> consumers;
+    };
+    vector<PendingUse> pending;
+};
 
 // Column-list declarations and temporary metadata use bind-time lifecycle handling.
 struct YardstickDeferredParseData : ParserExtensionParseData {

@@ -52,6 +52,7 @@
 #include "duckdb/planner/bind_context.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
@@ -1935,40 +1936,420 @@ static string BatchTemporaryMeasureName(const string &sql) {
     return result;
 }
 
+#if YARDSTICK_GRAMMAR_EXTENSION
+// Preflight runs before the TEMP view (and possibly its input tables) exist.
+// Preserve output positions through inline projections so a relation column
+// list renames exactly the same slots that DuckDB will expose at bind time.
+struct BatchColumns {
+    Identifier alias;
+    vector<Identifier> names;
+    vector<idx_t> measures;
+    bool needs_layout = false;
+
+    bool IsMeasure(const Identifier &name) const {
+        for (auto pos : measures) {
+            if (name == names[pos]) return true;
+        }
+        return false;
+    }
+
+    bool ReferencesMeasure(const ParsedExpression &expr, const std::unordered_set<string> &locals = {}) {
+        if (measures.empty()) return false;
+        if (expr.GetExpressionClass() == ExpressionClass::LAMBDA) {
+            auto &lambda = expr.Cast<LambdaExpression>();
+            auto parameters = locals;
+            if (AddYardstickLambdaBindings(lambda, parameters)) return ReferencesMeasure(lambda.Right(), parameters);
+        }
+        string field;
+        auto row = NativeRowReference(expr, field);
+        if (row && locals.count(StringUtil::Lower(row->GetColumnName().GetIdentifierName()))) return false;
+        if (row && row->GetColumnName() == alias && std::find(names.begin(), names.end(), alias) == names.end()) {
+            return field.empty() || IsMeasure(Identifier(field));
+        }
+        if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+            auto &parts = expr.Cast<ColumnRefExpression>().ColumnNames();
+            if (locals.count(StringUtil::Lower(parts.front().GetIdentifierName()))) return false;
+            return (parts.size() == 1 || parts[parts.size() - 2] == alias) && IsMeasure(parts.back());
+        }
+        bool referenced = false;
+        if (expr.GetExpressionClass() == ExpressionClass::STAR) {
+            auto &star = expr.Cast<StarExpression>();
+            if (!star.IsColumns()) return false; // count(*) has no column dependency.
+            ExpandStar(star, [&](idx_t, bool measure) { referenced |= measure; });
+            return referenced;
+        }
+        ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+            referenced |= ReferencesMeasure(child, locals);
+        });
+        return referenced;
+    }
+
+    // Let DuckDB select names without ever probing the consumer's FROM.
+    // Only repeatable selectors may be evaluated during preflight.
+    vector<Identifier> SelectedNames(const ParsedExpression &expr) {
+        if (!CurrentNativeYardstickClientContext()) {
+            needs_layout = true;
+            return {};
+        }
+        auto columns = make_uniq<SelectNode>();
+        columns->from_table = make_uniq<EmptyTableRef>();
+        for (auto &name : names) {
+            auto slot = ConstantExpression::FromValue(Value());
+            slot->SetAlias(name);
+            columns->select_list.push_back(std::move(slot));
+        }
+        auto rows = make_uniq<SelectStatement>();
+        rows->node = std::move(columns);
+        SelectNode probe;
+        probe.from_table = make_uniq<SubqueryRef>(std::move(rows), alias);
+        probe.select_list.push_back(expr.Copy());
+        return BindNativeYardstickProbe(probe).names;
+    }
+
+    void ExpandStar(const StarExpression &star, const std::function<void(idx_t, bool)> &emit) {
+        if (!star.RelationName().empty() && star.RelationName() != alias) return;
+        unique_ptr<duckdb_re2::Regex> filter;
+        if (star.Expression()) {
+            if (star.Expression()->GetExpressionClass() != ExpressionClass::CONSTANT) {
+                if (names.empty()) return;
+                if (CurrentNativeYardstickClientContext() && !ContextExpressionCanRepeat(*star.Expression())) {
+                    throw BinderException("TEMP batch COLUMNS selector must be repeatable");
+                }
+                for (auto &selected : SelectedNames(star)) {
+                    auto it = std::find(names.begin(), names.end(), selected);
+                    if (it != names.end()) emit(it - names.begin(), IsMeasure(selected));
+                }
+                return;
+            }
+            filter = make_uniq<duckdb_re2::Regex>(star.Expression()->Cast<ConstantExpression>().GetLiteral().text);
+        }
+        for (idx_t i = 0; i < names.size(); i++) {
+            auto &name = names[i];
+            duckdb_re2::Match match;
+            if (filter && !duckdb_re2::RegexSearch(name.GetIdentifierName(), match, *filter)) continue;
+            if (star.ExcludeList().count(QualifiedColumnName(alias, name))) continue;
+            auto replacement = star.ReplaceList().find(name);
+            bool measure = replacement == star.ReplaceList().end()
+                ? std::find(measures.begin(), measures.end(), i) != measures.end()
+                : ReferencesMeasure(*replacement->second);
+            emit(i, measure);
+        }
+    }
+};
+
+struct BatchProjection {
+    // Resolve the declaration first. Its output becomes the source for each
+    // consumer, using the same projection and alias rules on both sides.
+    BatchColumns source;
+    bool needs_layout = false;
+    bool consumed = false;
+
+    // A CTE body sees the bindings of its defining scope, not the nested
+    // query that happens to read it. Exclude the body while resolving it.
+    struct Scope {
+        QueryNode &query;
+        const Scope *outer;
+        const CommonTableExpressionInfo *active = nullptr;
+        const Identifier *recursive_name = nullptr;
+    };
+
+    BatchColumns Input(const Scope &scope, TableRef &ref) {
+        BatchColumns input;
+        auto alias = ref.alias;
+        if (ref.type == TableReferenceType::SUBQUERY) {
+            input = Project(*ref.Cast<SubqueryRef>().subquery->node, &scope);
+        } else if (ref.type == TableReferenceType::BASE_TABLE) {
+            auto &base = ref.Cast<BaseTableRef>();
+            if (alias.empty()) alias = base.Table();
+            auto &qualified = base.GetQualifiedName();
+            auto owner = &scope;
+            CommonTableExpressionInfo *cte = nullptr;
+            if (qualified.Schema().empty() && qualified.Catalog().empty()) {
+                for (; owner; owner = owner->outer) {
+                    if (owner->recursive_name && *owner->recursive_name == base.Table()) return {};
+                    for (auto &entry : owner->query.cte_map.map) {
+                        if (entry.second.get() == owner->active) break;
+                        if (entry.first == base.Table()) {
+                            cte = entry.second.get();
+                            break;
+                        }
+                    }
+                    if (cte) break;
+                }
+            }
+            if (cte) {
+                Scope definition {owner->query, owner->outer, cte};
+                input = Project(*cte->query_node, &definition);
+                if (!input.names.empty()) {
+                    input.names = BindContext::AliasColumnNames(base.Table(), input.names, cte->aliases);
+                }
+            } else if (base.Table() == source.alias &&
+                       (qualified.Schema().empty() || qualified.Catalog() == "temp" ||
+                        IsUnqualifiedOrTemporarySchemaReference({qualified.Schema().GetIdentifierName(),
+                                                                  base.Table().GetIdentifierName()}))) {
+                input = source;
+            }
+        }
+        input.alias = alias;
+        if (!input.names.empty()) {
+            input.names = BindContext::AliasColumnNames(alias, input.names, ref.column_name_alias);
+        }
+        return input;
+    }
+
+    BatchColumns Project(QueryNode &query, const Scope *outer = nullptr, TableRef *binding = nullptr,
+                         vector<JoinRef *> joins = {}) {
+        Scope scope {query, outer};
+        if (query.type == QueryNodeType::RECURSIVE_CTE_NODE) {
+            auto &cte = query.Cast<RecursiveCTENode>();
+            auto output = Project(*cte.left, &scope);
+            // Only the recursive term sees the working table. Its reads
+            // cannot establish a use of a same-named TEMP view.
+            scope.recursive_name = &cte.ctename;
+            Project(*cte.right, &scope);
+            return output;
+        }
+        if (query.type == QueryNodeType::SET_OPERATION_NODE) {
+            BatchColumns result;
+            for (auto &arm : query.Cast<SetOperationNode>().children) {
+                auto output = Project(*arm, &scope);
+                if (result.names.empty()) result = std::move(output);
+            }
+            return result;
+        }
+        if (query.type != QueryNodeType::SELECT_NODE) return {};
+        auto &select = query.Cast<SelectNode>();
+        if (!binding) binding = select.from_table.get();
+        // Each side of a join can independently supply the TEMP measure.
+        if (binding && binding->type == TableReferenceType::JOIN && !source.measures.empty()) {
+            auto &join = binding->Cast<JoinRef>();
+            joins.push_back(&join);
+            auto left = Project(query, outer, join.left.get(), joins);
+            auto right = Project(query, outer, join.right.get(), std::move(joins));
+            return left.measures.empty() ? std::move(right) : std::move(left);
+        }
+        BatchColumns input, output;
+        if (binding) input = Input(scope, *binding);
+        auto inspect = [&](const unique_ptr<ParsedExpression> &expr) {
+            if (!expr) return;
+            consumed |= input.ReferencesMeasure(*expr);
+            ParsedExpressionIterator::VisitExpression<SubqueryExpression>(*expr, [&](const SubqueryExpression &sub) {
+                Project(*sub.Subquery()->node, &scope);
+                if (input.measures.empty() || consumed) return;
+                // Local FROM columns and lambdas shadow outer captures. Use
+                // the same scope walk as declaration binding at every depth.
+                if (!CurrentNativeYardstickClientContext()) {
+                    needs_layout = true;
+                    return;
+                }
+                auto copy = sub.Copy();
+                VisitDeclarationCaptures(copy, binding, [&](ParsedExpression &capture) {
+                    consumed |= input.ReferencesMeasure(capture);
+                }, false);
+            });
+        };
+        // Predicates see child bindings. Each enclosing join and the SELECT
+        // see the name exposed by the completed join.
+        for (auto it = joins.rbegin(); it != joins.rend(); ++it) {
+            auto join = *it;
+            inspect(join->condition);
+            for (auto &column : join->using_columns) consumed |= input.IsMeasure(column);
+            if (!join->alias.empty()) input.alias = join->alias;
+        }
+        inspect(select.where_clause);
+        inspect(select.having);
+        inspect(select.qualify);
+        for (auto &key : select.groups.group_expressions) inspect(key);
+        ParsedExpressionIterator::EnumerateQueryNodeModifiers(query, inspect);
+        for (auto &expr : select.select_list) {
+            auto kind = expr->GetExpressionClass();
+            if (auto filter = FilteredStar(*expr)) {
+                if (source.alias.empty() || !CurrentNativeYardstickClientContext()) {
+                    needs_layout = true;
+                    continue;
+                }
+                auto &args = filter->GetArguments();
+                auto &star = args[0].GetExpression().Cast<StarExpression>();
+                if (input.names.empty() || (!star.RelationName().empty() && star.RelationName() != input.alias)) continue;
+                if (args[1].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
+                    throw BinderException("TEMP batch star patterns must be literals");
+                }
+                for (auto &name : input.SelectedNames(*expr)) {
+                    if (input.IsMeasure(name)) {
+                        consumed = true;
+                        output.measures.push_back(output.names.size());
+                    }
+                    output.names.push_back(name);
+                }
+                continue;
+            }
+            if (kind != ExpressionClass::STAR) {
+                inspect(expr);
+                bool declaration = source.measures.empty() && kind == ExpressionClass::FUNCTION &&
+                                   expr->Cast<FunctionExpression>().FunctionName() == "__yardstick_measure";
+                if (declaration || (!input.measures.empty() && input.ReferencesMeasure(*expr))) {
+                    output.measures.push_back(output.names.size());
+                }
+                output.names.push_back(expr->GetName());
+                continue;
+            }
+            auto &star = expr->Cast<StarExpression>();
+            if (source.alias.empty() && input.names.empty()) needs_layout = true;
+            input.ExpandStar(star, [&](idx_t i, bool measure) {
+                if (measure) output.measures.push_back(output.names.size());
+                output.names.push_back(input.names[i]);
+                consumed |= measure;
+            });
+        }
+        needs_layout |= input.needs_layout;
+        return output;
+    }
+};
+
+// Return no decision for statement forms owned by the compatibility
+// parser (e.g. a dynamic PIVOT). For native queries an AGGREGATE on an
+// unrelated relation must never establish use of the TEMP view.
+static std::optional<bool> BatchQueryConsumes(const string &select_sql, BatchProjection &projection) {
+    Parser parser(YardstickParserOptions());
+    if (!ParseNativeYardstickQuery(select_sql, parser) || parser.statements.size() != 1 ||
+        parser.statements[0]->type != StatementType::SELECT_STATEMENT) return std::nullopt;
+    auto &node = *parser.statements[0]->Cast<SelectStatement>().node;
+    if (node.type == QueryNodeType::SELECT_NODE) {
+        auto &input = node.Cast<SelectNode>().from_table;
+        if (input && input->type == TableReferenceType::PIVOT) return std::nullopt;
+    }
+    projection.Project(node);
+    return projection.consumed;
+}
+#else
+struct BatchColumns {};
+#endif
+
+using BatchConsumers = vector<YardstickTemporaryBatch::Consumer>;
+
+// False means the binder must finish validation when CREATE supplies the layout.
+static bool ValidateBatchConsumers(const string &declaration, const BatchConsumers &consumers,
+                                   const BatchColumns &source) {
+    bool used = false;
+    for (auto &consumer : consumers) {
+        auto &sql = consumer.sql;
+        auto &name = consumer.binding;
+        DropViewInfo drop;
+        if (ExtractDropViewInfoFromSql(sql, drop) && drop.targets_temporary_view &&
+            StringUtil::CIEquals(drop.view_name, name)) {
+            used = true;
+            break;
+        }
+        auto select = SelectPortionForTableAnalysis(sql);
+        std::optional<bool> consumes;
+#if YARDSTICK_GRAMMAR_EXTENSION
+        if (!source.measures.empty()) {
+            BatchProjection projection;
+            projection.source = source;
+            projection.source.alias = Identifier(name);
+            consumes = BatchQueryConsumes(select, projection);
+            if (projection.needs_layout) return false;
+        }
+#endif
+        if (!consumes.has_value()) {
+            // Compatibility syntax has no native projection tree.
+            consumes = yardstick_has_aggregate(sql.c_str());
+            if (!*consumes) {
+                yardstick_push_measure_view_namespace();
+                auto probe = yardstick_process_create_view(declaration.c_str());
+                consumes = !probe.error && yardstick_has_aggregate(select.c_str());
+                yardstick_free_create_view_result(probe);
+                yardstick_pop_measure_view_namespace();
+            }
+        }
+        if (!*consumes) continue;
+        bool direct = StartsWithSelectStatement(sql);
+#if YARDSTICK_GRAMMAR_EXTENSION
+        if (!direct) {
+            Parser parser(YardstickParserOptions());
+            direct = ParseNativeYardstickQuery(sql, parser) && parser.statements.size() == 1 &&
+                     parser.statements[0]->type == StatementType::SELECT_STATEMENT;
+        }
+#endif
+        if (direct) throw ParserException("TEMPORARY AS MEASURE views cannot be returned directly from a statement batch");
+        used = true;
+    }
+    if (!used) {
+        throw ParserException("TEMPORARY AS MEASURE views must be used in the same statement batch as AGGREGATE()");
+    }
+    return true;
+}
+
 static shared_ptr<YardstickTemporaryBatch> ValidateTemporaryBatch(
     const std::vector<string> &statements, const vector<std::pair<string, idx_t>> &batch_temporary_declarations) {
     if (batch_temporary_declarations.empty()) return nullptr;
+    auto batch = make_shared_ptr<YardstickTemporaryBatch>();
     for (auto &declaration : batch_temporary_declarations) {
-        bool used = false;
+        auto &name = declaration.first;
+        auto sql = statements[declaration.second];
+        StringUtil::Trim(sql);
+        BatchConsumers consumers;
+        string binding = name;
         for (idx_t i = declaration.second + 1; i < statements.size(); i++) {
-            DropViewInfo drop;
-            if (ExtractDropViewInfoFromSql(statements[i], drop) && drop.targets_temporary_view &&
-                StringUtil::CIEquals(drop.view_name, declaration.first)) {
-                used = true;
-                break;
+#if YARDSTICK_GRAMMAR_EXTENSION
+            auto pos = SkipWhitespaceAndComments(statements[i], 0);
+            if (ConsumeKeyword(statements[i], pos, "ALTER")) {
+                pos = SkipWhitespaceAndComments(statements[i], pos);
+                if (!ConsumeKeyword(statements[i], pos, "VIEW")) continue;
+                Parser parser(YardstickBuiltinParserOptions());
+                parser.ParseQuery(statements[i]);
+                auto &alter = *parser.statements[0]->Cast<AlterStatement>().info;
+                if (alter.type != AlterType::ALTER_VIEW) continue;
+                auto &target = alter.GetQualifiedName();
+                if (alter.Cast<AlterViewInfo>().alter_view_type != AlterViewType::RENAME_VIEW ||
+                    target.Name() != Identifier(binding) ||
+                    (!target.Catalog().empty() && target.Catalog() != "temp") ||
+                    (target.Catalog().empty() && !target.Schema().empty() &&
+                     !IsUnqualifiedOrTemporarySchemaReference({target.Schema().GetIdentifierName(), binding}))) {
+                    continue;
+                }
+                binding = alter.Cast<RenameViewInfo>().new_view_name.GetIdentifierName();
+                continue;
             }
-            if (!StatementReadsFromView(statements[i], declaration.first)) continue;
-            if (!yardstick_has_aggregate(statements[i].c_str())) {
-                // Implicit references need the declaration's column names
-                // before the batch executes. Never publish this parse probe.
-                auto select = SelectPortionForTableAnalysis(statements[i]);
-                yardstick_push_measure_view_namespace();
-                auto probe = yardstick_process_create_view(statements[declaration.second].c_str());
-                bool implicit = !probe.error && yardstick_has_aggregate(select.c_str());
-                yardstick_free_create_view_result(probe);
-                yardstick_pop_measure_view_namespace();
-                if (!implicit) continue;
+#endif
+            // The SELECT summary only exposes root FROM bindings. A set
+            // operation or nested query can use the view solely in a child.
+            auto candidate = statements[i];
+#if YARDSTICK_GRAMMAR_EXTENSION
+            candidate = ExpandStaticQuerySources(candidate, true);
+            Parser parsed(YardstickParserOptions());
+            if (ParseNativeYardstickQuery(candidate, parsed) && parsed.statements.size() == 1 &&
+                BatchReadsTemporaryView(*parsed.statements[0], Identifier(binding))) {
+                consumers.push_back({std::move(candidate), binding});
+                continue;
             }
-            if (StartsWithSelectStatement(statements[i])) {
-                throw ParserException("TEMPORARY AS MEASURE views cannot be returned directly from a statement batch");
+#endif
+            if (StartsWithDropViewStatement(candidate) || StatementReadsFromView(candidate, binding) ||
+                StatementTextReadsFromView(SelectPortionForTableAnalysis(candidate), binding, false, true)) {
+                consumers.push_back({std::move(candidate), binding});
             }
-            used = true;
         }
-        if (!used) {
-            throw ParserException("TEMPORARY AS MEASURE views must be used in the same statement batch as AGGREGATE()");
+#if YARDSTICK_GRAMMAR_EXTENSION
+        BatchProjection projection;
+        Parser ddl(YardstickParserOptions());
+        if (ParseNativeYardstickQuery(sql, ddl) && ddl.statements.size() == 1 &&
+            ddl.statements[0]->type == StatementType::CREATE_STATEMENT) {
+            auto &view = ddl.statements[0]->Cast<CreateStatement>().info->Cast<CreateViewInfo>();
+            projection.source = projection.Project(*view.query->node);
+            projection.source.alias = view.GetViewName();
+            if (projection.needs_layout && !consumers.empty()) {
+                batch->pending.push_back({sql, std::move(consumers)});
+                continue;
+            }
         }
+        if (!ValidateBatchConsumers(sql, consumers, projection.source)) {
+            batch->pending.push_back({sql, std::move(consumers)});
+        }
+#else
+        ValidateBatchConsumers(sql, consumers, {});
+#endif
     }
-    return make_shared_ptr<YardstickTemporaryBatch>();
+    return batch;
 }
 
 #if YARDSTICK_GRAMMAR_EXTENSION
@@ -2608,6 +2989,26 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
         if (saved && bound.plan->type == LogicalOperatorType::LOGICAL_CREATE_VIEW) {
             auto &view = bound.plan->Cast<LogicalCreate>().info->Cast<CreateViewInfo>();
             view.query = std::move(saved->Cast<CreateStatement>().info->Cast<CreateViewInfo>().query);
+        }
+        // The configured store delegates TEMP DDL back here with a fresh
+        // parse data object. The original batch belongs to the connection.
+        auto batch = state->current_batch.batch;
+        if (batch && bound.plan->type == LogicalOperatorType::LOGICAL_CREATE_VIEW) {
+            for (auto &pending : batch->pending) {
+                if (pending.declaration != data.sql) continue;
+                auto &view = bound.plan->Cast<LogicalCreate>().info->Cast<CreateViewInfo>();
+                BatchColumns source;
+                source.alias = view.GetViewName();
+                source.names = view.names;
+                for (idx_t i = 0; i < source.names.size(); i++) {
+                    if (yardstick_is_measure_column(measure_name.c_str(), source.names[i].GetIdentifierName().c_str())) {
+                        source.measures.push_back(i);
+                    }
+                }
+                if (!ValidateBatchConsumers(data.sql, pending.consumers, source)) {
+                    throw BinderException("Could not resolve TEMP measure projection");
+                }
+            }
         }
         if (!measure_name.empty()) AttachMeasureDefinition(bound, measure_name, projection, declaration);
         return bound;
