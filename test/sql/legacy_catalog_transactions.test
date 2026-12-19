@@ -112,3 +112,73 @@ query I
 EXECUTE legacy_tx_query;
 ----
 35
+
+# An expanded filter can duplicate its parameter. AT parameters also need
+# registration before the compatibility parser can lower the modifier.
+statement ok
+PREPARE legacy_positional AS SELECT AGGREGATE(total) FROM legacy_tx_v WHERE i=?;
+
+query I
+EXECUTE legacy_positional(7);
+----
+35
+
+statement ok
+PREPARE legacy_at_numbered AS SELECT AGGREGATE(total) AT (WHERE i=$1) FROM legacy_tx_v;
+
+query I
+EXECUTE legacy_at_numbered(7);
+----
+35
+
+statement ok
+PREPARE legacy_at_positional AS SELECT AGGREGATE(total) AT (WHERE i=?) FROM legacy_tx_v;
+
+query I
+EXECUTE legacy_at_positional(7);
+----
+35
+
+statement ok
+PREPARE legacy_at_named AS SELECT AGGREGATE(total) AT (WHERE i=$input_value) FROM legacy_tx_v;
+
+query I
+EXECUTE legacy_at_named(input_value := 7);
+----
+35
+
+# Use DuckDB's PREPARE grammar even when definition routing is active.
+statement ok
+SET yardstick_definition_table='temp.main.legacy_prepare_defs';
+
+statement ok
+PREPARE legacy_plain AS SELECT SUM(i) AS total FROM legacy_tx_base WHERE i=? AND (? % 2 = 1);
+
+query I
+EXECUTE legacy_plain(7, 3);
+----
+7
+
+statement error
+PREPARE legacy_bad_ddl AS CREATE TEMP VIEW legacy_bad_shadow AS
+SELECT i, SUM(i * 3) AS MEASURE total FROM legacy_tx_base;
+----
+
+statement error
+PREPARE legacy_bad_drop AS DROP VIEW legacy_tx_v;
+----
+
+statement ok
+CREATE TABLE legacy_prep_result(i INTEGER);
+
+statement ok
+PREPARE legacy_insert AS INSERT INTO legacy_prep_result
+SELECT i FROM legacy_tx_base WHERE i = $1;
+
+statement ok
+EXECUTE legacy_insert(7);
+
+query I
+SELECT * FROM legacy_prep_result;
+----
+7

@@ -39,6 +39,7 @@ public:
 bool RouteYardstickDefinitionStatements(const string &query, const ParserOptions &options);
 bool YardstickDefinitionParsingBypassed();
 bool YardstickDefinitionStoreConfigured(const ClientContext &context);
+bool NeedsYardstickBinding(ClientContext &context, const string &sql, const ParserOptions &options);
 unique_ptr<TableRef> YardstickDefinitionQueryRef(ClientContext &context, const string &sql,
                                                 const ParserOptions &options, ParserExtensionInfo *parser_info);
 void HandleAggregateWarnings(ClientContext &context, const string &warnings);
@@ -57,6 +58,7 @@ struct YardstickDefinitionParseData : ParserExtensionParseData {
 };
 
 void RegisterYardstickDefinitionStore(DBConfig &config);
+string QualifyNativeMeasureSources(ClientContext &context, const string &sql, const ParserOptions &options);
 BoundStatement BindYardstickDefinitionStatement(ClientContext &context, Binder &binder,
                                                 const YardstickDefinitionParseData &data,
                                                 ParserExtensionInfo *parser_info, bool plan_only = false);
@@ -83,9 +85,5 @@ private:
 bool HasCatalogReference(const string &sql);
 void AttachMeasureDefinition(BoundStatement &bound, const string &name);
 
-class YardstickTemporaryDefinitionScope {
-public:
-    virtual ~YardstickTemporaryDefinitionScope() = default;
-};
-unique_ptr<YardstickTemporaryDefinitionScope> EnterYardstickTemporaryDefinitions(ClientContext &context);
+void QualifyPermanentViewReferences(ClientContext &context, SQLStatement &statement);
 } // namespace duckdb

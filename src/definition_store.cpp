@@ -32,6 +32,7 @@
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/list.hpp"
@@ -142,7 +143,17 @@ QueryNode &SubqueryNode(SubqueryExpression &expression) {
 #endif
 }
 
-optional_ptr<CatalogEntry> FindNativeEntry(ClientContext &context, const ViewName &name) {
+optional_ptr<CatalogEntry> FindNativeEntry(ClientContext &context, ViewName name) {
+    if (name.catalog.empty() && !name.schema.empty()) {
+#if YARDSTICK_NEW_EXPR_API
+        Identifier catalog, schema(name.schema);
+        Binder::BindSchemaOrCatalog(context, catalog, schema);
+        name.catalog = NameString(catalog);
+        name.schema = NameString(schema);
+#else
+        Binder::BindSchemaOrCatalog(context, name.catalog, name.schema);
+#endif
+    }
 #if YARDSTICK_NEW_EXPR_API
     EntryLookupInfo lookup(CatalogType::TABLE_ENTRY,
         QualifiedName(Identifier(name.catalog), Identifier(name.schema), Identifier(name.name)));
@@ -534,6 +545,7 @@ void SetDefinitionTable(ClientContext &context, SetScope scope, Value &value) {
 BoundStatement BindSQL(ClientContext &context, Binder &parent, const string &sql, const ParserOptions &options) {
     auto statements = Parse(sql, options);
     if (statements.size() != 1) throw BinderException("Expected one Yardstick statement");
+    QualifyPermanentViewReferences(context, *statements[0]);
     auto binder = Binder::CreateBinder(context, &parent);
     return binder->Bind(*statements[0]);
 }
@@ -571,6 +583,8 @@ string KeyPredicate(const ViewName &name) {
            QuoteString(name.schema) + ") AND lower(view_name) = lower(" + QuoteString(name.name) + ")";
 }
 
+string FirstKeyword(const string &sql);
+
 string MaskMeasureDeclarations(const string &sql) {
     auto result = sql;
     auto tokens = Parser::Tokenize(sql);
@@ -583,9 +597,16 @@ string MaskMeasureDeclarations(const string &sql) {
         auto word = StringUtil::Upper(sql.substr(token.start, end - token.start));
         auto next = index + 1;
         while (next < tokens.size() && tokens[next].type == SimplifiedTokenType::SIMPLIFIED_TOKEN_COMMENT) next++;
-        if (previous == "AS" && word == "MEASURE" && next < tokens.size() &&
-            tokens[next].type == SimplifiedTokenType::SIMPLIFIED_TOKEN_IDENTIFIER) {
-            std::fill(result.begin() + token.start, result.begin() + end, ' ');
+        if (previous == "AS" && word == "MEASURE" && next < tokens.size()) {
+            // DuckDB also accepts unreserved keywords such as cost and
+            // years as aliases. Keep a plain "AS measure FROM ..." intact.
+            auto type = tokens[next].type;
+            if (type == SimplifiedTokenType::SIMPLIFIED_TOKEN_IDENTIFIER ||
+                type == SimplifiedTokenType::SIMPLIFIED_TOKEN_STRING_CONSTANT ||
+                (type == SimplifiedTokenType::SIMPLIFIED_TOKEN_KEYWORD &&
+                 FirstKeyword(sql.substr(tokens[next].start)) != "FROM")) {
+                std::fill(result.begin() + token.start, result.begin() + end, ' ');
+            }
         }
         previous = std::move(word);
     }
@@ -772,7 +793,7 @@ idx_t IdentifierEnd(const string &sql, idx_t start) {
 // Persist resolved source names, so USE/search_path changes in a later session
 // cannot redirect a stored measure to an unrelated table. Keep declaration SQL
 // intact, including AS MEASURE, comments, and header column aliases.
-string QualifyDefinitionSources(ClientContext &context, DefinitionScope &definitions, const string &sql,
+string QualifyDefinitionSources(ClientContext &context, optional_ptr<DefinitionScope> definitions, const string &sql,
                                 SelectStatement &query, bool temporary_store) {
     vector<std::pair<idx_t, std::pair<idx_t, string>>> replacements;
     auto tokens = Parser::Tokenize(sql);
@@ -786,10 +807,11 @@ string QualifyDefinitionSources(ClientContext &context, DefinitionScope &definit
                 throw BinderException("A persistent Yardstick definition cannot reference temporary table %s", input.name);
             }
             resolved = {NameString(entry->ParentCatalog().GetName()), NameString(entry->ParentSchema().name), NameString(entry->name)};
-        } else if (auto definition = definitions.Find(input)) {
-            resolved = definition->name;
         } else {
-            return; // Leave replacement scans (including file paths) to DuckDB.
+            if (!definitions) return;
+            auto definition = definitions->Find(input);
+            if (!definition) return; // Leave replacement scans (including file paths) to DuckDB.
+            resolved = definition->name;
         }
 #if YARDSTICK_NEW_EXPR_API
         idx_t start = ref.query_location.Start();
@@ -820,6 +842,35 @@ string QualifyDefinitionSources(ClientContext &context, DefinitionScope &definit
 }
 } // namespace
 
+string QualifyNativeMeasureSources(ClientContext &context, const string &sql, const ParserOptions &options) {
+    // Mask only declaration markers. Keeping byte offsets intact lets us
+    // replace table references in the original SQL without losing aliases,
+    // star projections or the caller's grammar-specific expressions.
+    vector<unique_ptr<SQLStatement>> statements;
+#if YARDSTICK_GRAMMAR_EXTENSION
+    auto current = CurrentNativeYardstickParserOptions();
+    Parser parser(current ? *current : options);
+    if (ParseNativeYardstickQuery(sql, parser)) {
+        statements = std::move(parser.statements);
+    } else
+#endif
+    {
+        statements = Parse(MaskMeasureDeclarations(sql), options);
+    }
+    if (statements.size() != 1 || statements[0]->type != StatementType::CREATE_STATEMENT) return sql;
+    auto &info = statements[0]->Cast<CreateStatement>().info;
+    if (!info || info->type != CatalogType::VIEW_ENTRY) return sql;
+    auto &view = info->Cast<CreateViewInfo>();
+    if (view.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
+        auto binder = Binder::CreateBinder(context);
+        binder->SearchSchema(view);
+        if (FindNativeEntry(context, GetName(view))) return sql;
+    }
+    // Native views use DuckDB's own dependency rules. Only persistent
+    // table-backed definitions prohibit temporary sources here.
+    return QualifyDefinitionSources(context, nullptr, sql, *view.query, true);
+}
+
 bool RouteYardstickDefinitionStatements(const string &query, const ParserOptions &options) {
     if (parsing_bypass) return false;
     if (StringUtil::Contains(StringUtil::Lower(query), DEFINITION_SETTING)) return true;
@@ -831,6 +882,9 @@ bool RouteYardstickDefinitionStatements(const string &query, const ParserOptions
 #endif
 }
 bool YardstickDefinitionParsingBypassed() { return parsing_bypass != 0; }
+bool NeedsYardstickBinding(ClientContext &context, const string &sql, const ParserOptions &options) {
+    return NeedsDefinitionLookup(context, sql, options);
+}
 bool YardstickDefinitionStoreConfigured(const ClientContext &context) { return !DefinitionTable(context).empty(); }
 
 unique_ptr<TableRef> YardstickDefinitionQueryRef(ClientContext &context, const string &sql,
@@ -841,12 +895,17 @@ unique_ptr<TableRef> YardstickDefinitionQueryRef(ClientContext &context, const s
     NativeYardstickBindScope bind_scope(context);
     NativeYardstickParseScope parse_scope(parser_info, options);
 #endif
+    if (!NeedsDefinitionLookup(context, sql, options)) {
+        // A parameterized SELECT can come through this bind-replace path
+        // even when all of its inputs are ordinary native tables.
+        auto statements = Parse(sql, options);
+        return make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(std::move(statements[0])));
+    }
     unique_ptr<DefinitionScope> local_definitions;
     if (!active_definitions || &active_definitions->context != &context) {
         local_definitions = make_uniq<DefinitionScope>(context, DefinitionTable(context), options);
         local_definitions->Hydrate();
     }
-    auto temporary = EnterYardstickTemporaryDefinitions(context);
     auto expanded = yardstick_expand_aggregate(sql.c_str());
     string error = expanded.error ? expanded.error : "";
     string query = expanded.expanded_sql ? expanded.expanded_sql : sql;
@@ -858,6 +917,7 @@ unique_ptr<TableRef> YardstickDefinitionQueryRef(ClientContext &context, const s
     if (statements.size() != 1 || statements[0]->type != StatementType::SELECT_STATEMENT) {
         throw BinderException("yardstick() requires one SELECT statement");
     }
+    QualifyPermanentViewReferences(context, *statements[0]);
     return make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(std::move(statements[0])));
 }
 
@@ -912,7 +972,11 @@ bool HasCatalogReference(const string &sql) {
     }
     auto tokens = Parser::Tokenize(sql);
     std::lock_guard<std::mutex> lock(hints_lock);
+    bool after_as = false;
     for (auto &token : tokens) {
+        if (token.type == SimplifiedTokenType::SIMPLIFIED_TOKEN_COMMENT) continue;
+        bool alias = after_as;
+        after_as = false;
         if (token.type != SimplifiedTokenType::SIMPLIFIED_TOKEN_IDENTIFIER &&
             token.type != SimplifiedTokenType::SIMPLIFIED_TOKEN_KEYWORD) continue;
         auto start = token.start;
@@ -921,9 +985,58 @@ bool HasCatalogReference(const string &sql) {
             start++;
             end--;
         }
-        if (live_names.count(lower.substr(start, end - start))) return true;
+        auto word = lower.substr(start, end - start);
+        after_as = sql[token.start] != '"' && word == "as";
+        if (!alias && live_names.count(word)) return true;
     }
     return false;
+}
+
+// Yardstick treats main.v as the permanent view under a TEMP shadow. Pin
+// the row source to the same catalog used for its measure expressions.
+void QualifyPermanentViewReferences(ClientContext &context, SQLStatement &statement) {
+    if (statement.type == StatementType::DROP_STATEMENT) {
+        auto &drop = *statement.Cast<DropStatement>().info;
+        auto name = GetName(drop);
+        if (drop.type == CatalogType::VIEW_ENTRY && name.catalog.empty() && StringUtil::CIEquals(name.schema, "main")) {
+#if YARDSTICK_NEW_EXPR_API
+            drop.SetQualifiedName(QualifiedName(DatabaseManager::GetDefaultDatabase(context), DEFAULT_SCHEMA,
+                                                Identifier(name.name)));
+#else
+            drop.catalog = DatabaseManager::GetDefaultDatabase(context);
+#endif
+        }
+        return;
+    }
+    SelectStatement *query = nullptr;
+    if (statement.type == StatementType::SELECT_STATEMENT) {
+        query = &statement.Cast<SelectStatement>();
+    } else if (statement.type == StatementType::CREATE_STATEMENT) {
+        auto &info = *statement.Cast<CreateStatement>().info;
+        if (info.type == CatalogType::TABLE_ENTRY) query = info.Cast<CreateTableInfo>().query.get();
+    } else if (statement.type == StatementType::INSERT_STATEMENT) {
+        auto &insert = statement.Cast<InsertStatement>();
+#if YARDSTICK_NEW_EXPR_API
+        if (insert.node) query = insert.node->select_statement.get();
+#else
+        query = insert.select_statement.get();
+#endif
+    }
+    if (!query) return;
+    DefinitionSourceVisitor visitor([&](BaseTableRef &ref, const DefinitionSourceVisitor::CteNames &) {
+        auto name = GetName(ref);
+        if (!name.catalog.empty() || !StringUtil::CIEquals(name.schema, "main")) return;
+        if (!FindNativeEntry(context, {"temp", "main", name.name})) return;
+        name.catalog = NameString(DatabaseManager::GetDefaultDatabase(context));
+        auto permanent = FindNativeEntry(context, name);
+        if (!permanent || permanent->type != CatalogType::VIEW_ENTRY) return;
+#if YARDSTICK_NEW_EXPR_API
+        ref.SetQualifiedName(Identifier(name.catalog), DEFAULT_SCHEMA, Identifier(name.name));
+#else
+        ref.catalog_name = name.catalog;
+#endif
+    });
+    visitor.Query(*query->node);
 }
 
 void AttachMeasureDefinition(BoundStatement &bound, const string &name) {
@@ -960,13 +1073,14 @@ NativeCatalogBinding::~NativeCatalogBinding() {
 
 string YardstickStoredRelationName(const BaseTableRef &ref) {
     auto name = GetName(ref);
-    if (!active_definitions) {
-        if (!catalog_context) return "";
-        if (name.catalog.empty() && StringUtil::CIEquals(name.schema, "main")) {
-            name.catalog = NameString(DatabaseManager::GetDefaultDatabase(*catalog_context));
-        }
-        auto entry = FindNativeEntry(*catalog_context, name);
-        if (!entry || entry->type != CatalogType::VIEW_ENTRY) return "";
+    auto context = active_definitions ? &active_definitions->context : catalog_context;
+    if (!context) return "";
+    if (name.catalog.empty() && StringUtil::CIEquals(name.schema, "main")) {
+        name.catalog = NameString(DatabaseManager::GetDefaultDatabase(*context));
+    }
+    auto entry = FindNativeEntry(*context, name);
+    if (entry) {
+        if (entry->type != CatalogType::VIEW_ENTRY) return "";
         auto &statement = entry->Cast<ViewCatalogEntry>().query;
         auto query = dynamic_cast<const MeasureQuery *>(statement.get());
         if (!query) {
@@ -983,7 +1097,7 @@ string YardstickStoredRelationName(const BaseTableRef &ref) {
                 DefinitionSourceVisitor sources([&](BaseTableRef &source, const DefinitionSourceVisitor::CteNames &ctes) {
                     auto input = GetName(source);
                     if (input.schema.empty() && ctes.count(StringUtil::Lower(input.name))) return;
-                    auto origin = FindNativeEntry(*catalog_context, input);
+                    auto origin = FindNativeEntry(*context, input);
                     if (!origin || origin->type != CatalogType::VIEW_ENTRY) return;
                     auto child = origin->Cast<ViewCatalogEntry>().query.get();
                     auto original = dynamic_cast<const MeasureQuery *>(child);
@@ -1003,8 +1117,8 @@ string YardstickStoredRelationName(const BaseTableRef &ref) {
         yardstick_import_measure_view(key.c_str(), query->definition.get());
         return qualified ? key : "";
     }
+    if (!active_definitions) return "";
     auto definition = active_definitions->Find(name);
-    if (!definition || FindNativeEntry(active_definitions->context, name)) return "";
     return definition ? definition->key : "";
 }
 
@@ -1122,7 +1236,6 @@ BoundStatement BindYardstickDefinitionStatement(ClientContext &context, Binder &
         local_definitions->Hydrate();
     }
     auto &definitions = *active_definitions;
-    auto temporary_definitions = EnterYardstickTemporaryDefinitions(context);
     string error;
     // Context modifiers need semantic lowering before the builtin parser can
     // accept them. Only view DDL needs inspection before that lowering.

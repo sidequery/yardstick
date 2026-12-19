@@ -208,7 +208,9 @@ queries rebind so replacements and drops are visible on subsequent executions.
 
 `RESET yardstick_definition_table` returns to the in-memory catalog. Each native
 view version carries its own measure definitions for the lifetime of that
-database instance. Use a definitions table to keep them across restarts.
+database instance. Native views resolve their source tables when created, so
+changing `search_path` or switching databases leaves existing totals intact.
+Use a definitions table to keep measures across restarts.
 
 The `yardstick(sql)` table function accepts one SELECT and reads the caller's
 transaction, including temporary objects and uncommitted rows. Run DDL and

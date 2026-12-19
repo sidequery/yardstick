@@ -4614,6 +4614,11 @@ fn qualify_where_for_inner_with_dimensions(
         if c.is_alphabetic() || c == '_' || c == '"' {
             let quoted = c == '"';
             let ident = consume_where_identifier(c, &mut chars);
+            // A named parameter is a value even if its name is also a dimension.
+            if result.ends_with('$') {
+                result.push_str(&ident);
+                continue;
+            }
             let next = chars.clone().find(|ch| !ch.is_whitespace());
             let already_qualified = previous_was_dot || next == Some('.');
             let is_function = next == Some('(');
@@ -11753,6 +11758,15 @@ GROUP BY s.year";
         assert_eq!(
             strip_at_where_qualifiers(r#"schema."function" (t."year") = 't.year''s' AND t."year"::schema.my_type = 1"#),
             r#"schema."function" ("year") = 't.year''s' AND "year"::schema.my_type = 1"#
+        );
+    }
+
+    #[test]
+    fn test_at_where_preserves_named_parameters() {
+        let dimensions = HashMap::from([("year".to_string(), "sale_year".to_string())]);
+        assert_eq!(
+            qualify_where_for_inner_with_dimensions("year = $year AND i = $input_value", &dimensions),
+            "(_inner.sale_year) = $year AND _inner.i = $input_value"
         );
     }
 

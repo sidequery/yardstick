@@ -47,7 +47,10 @@ These are hand-written models. The SQL tests exercise the corresponding implemen
   [mixed batch](../test/sql/native_mixed_transactions.test) and [compatibility](../test/sql/legacy_catalog_transactions.test)
   tests check observable reads, writes and failures across parser paths.
 - [TEMP cleanup](../test/sql/native_temp_lifecycle.test) assumes continued queries and eventual
-  successful commits. Its model excludes competing non-view objects and multiple names.
+  successful commits. Each native version owns its metadata. The model checks it against
+  an independent scope calculation and covers discarded plans. It excludes competing
+  non-view objects and multiple names. [SQL tests](../test/sql/catalog_view_identity.test)
+  cover rename, mixed native and stored measures, and attachment shorthand.
 - [Prepared queries](../test/sql/native_prepared_resolution.test) and [configured stores](../test/python/test_definition_store.py)
   cover rebinding and parameters. DefinitionResolution excludes simultaneous permanent
   native and stored namesakes, conflicting writes and transactional TEMP DDL.

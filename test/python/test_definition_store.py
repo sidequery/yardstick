@@ -33,8 +33,8 @@ class DefinitionStoreTests(unittest.TestCase):
         self.addCleanup(self.scratch.cleanup)
         self.store = Path(self.scratch.name) / "definitions.duckdb"
 
-    def run_sql(self, sql, *, readonly=False, ducklake=False, disable_inlining=False, expect_error=False):
-        args = [self.cli, "-unsigned", "-batch", "-csv", "-noheader", "-init", os.devnull]
+    def run_sql(self, sql, *, readonly=False, ducklake=False, disable_inlining=False, expect_error=False, header=False):
+        args = [self.cli, "-unsigned", "-batch", "-csv", "-header" if header else "-noheader", "-init", os.devnull]
         args += ["-cmd", f"LOAD {sql_string(self.extension)}"]
         if ducklake:
             extension = os.environ.get("YARDSTICK_DUCKLAKE_EXTENSION")
@@ -95,6 +95,23 @@ class DefinitionStoreTests(unittest.TestCase):
         )
         self.assertIn("sales_v", error)
 
+    def test_unrelated_measure_keeps_duplicate_output_names(self):
+        rows = self.run_sql(
+            "create table facts as select 7 as i;"
+            "create view metrics as select sum(i) as measure total from facts;"
+            "select 1 as total, 2 as total from facts;",
+            header=True,
+        )
+        self.assertEqual(rows, [["total", "total"], ["1", "2"]])
+        rows = self.run_sql(
+            "create table facts as select 7 as i;"
+            "set yardstick_definition_table='temp.main.defs';"
+            "prepare duplicate_names as select $1::integer as i, i as i from facts;"
+            "execute duplicate_names(1);",
+            header=True,
+        )
+        self.assertEqual(rows, [["i", "i"], ["1", "7"]])
+
     def test_native_queries_do_not_scan_definitions(self):
         # A scan would fail on the missing definition columns. Native-table and
         # constant queries should not touch this deliberately unrelated table.
@@ -103,9 +120,11 @@ class DefinitionStoreTests(unittest.TestCase):
             "insert into store.main.unrelated values (41);"
             "set yardstick_definition_table='store.main.unrelated';"
             "select value + 1 from store.main.unrelated;"
+            "prepare ordinary as select value + $1 from store.main.unrelated;"
+            "execute ordinary(2);"
             "select 7;"
         )
-        self.assertEqual(rows, [["42"], ["7"]])
+        self.assertEqual(rows, [["42"], ["43"], ["7"]])
 
     def test_explain_does_not_create_a_second_definition(self):
         self.create_sales_view()

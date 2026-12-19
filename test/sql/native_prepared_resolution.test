@@ -20,6 +20,15 @@ PREPARE prep_implicit AS SELECT total FROM prep_v;
 statement ok
 PREPARE prep_total AS SELECT AGGREGATE(total) FROM prep_v;
 
+# An ordinary aggregate that aliases a measure name keeps its parameters.
+statement ok
+PREPARE prep_plain AS SELECT SUM(i) AS total FROM prep_data WHERE i = ? AND (? % 2 = 1);
+
+query I
+EXECUTE prep_plain(7, 3);
+----
+7
+
 query I
 EXECUTE prep_total;
 ----
@@ -106,6 +115,29 @@ EXECUTE prep_total;
 
 statement ok
 PREPARE prep_stored AS SELECT AGGREGATE(total) FROM prep_v WHERE i = $1;
+
+# Reject DDL before the native binder can publish a TEMP overlay.
+statement error
+PREPARE prep_ddl AS CREATE TEMP VIEW prep_v(i, total) AS
+SELECT i, SUM(i * 3) AS MEASURE m FROM prep_data;
+----
+not a preparable statement
+
+query I
+EXECUTE prep_stored(7);
+----
+28
+
+# A legitimate PREPARE must see the batch-only shadow until PREPARE ends.
+# There is no permanent fallback, so EXECUTE must fail after cleanup.
+statement ok
+CREATE TEMP VIEW prep_batch_source AS SELECT i, SUM(i * 3) AS MEASURE total FROM prep_data;
+PREPARE prep_configured_batch AS SELECT AGGREGATE(total) FROM prep_batch_source;
+
+statement error
+EXECUTE prep_configured_batch;
+----
+prep_batch_source
 
 # AT parameters live in a modifier expression rather than the outer AST.
 statement ok

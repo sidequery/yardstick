@@ -61,6 +61,67 @@ SELECT count(*) FROM duckdb_views() WHERE view_name = 'scoped_lifecycle';
 statement ok
 RESET yardstick_definition_table;
 
+# Rows and metadata must follow the same shadow through rename and DROP.
+statement ok
+CREATE VIEW identity_shadow AS SELECT i, SUM(i) AS MEASURE total FROM temp_lifecycle_data;
+
+statement ok
+CREATE TEMP VIEW identity_shadow(i, total) AS
+SELECT i + 100, SUM(i * 3) AS MEASURE m FROM temp_lifecycle_data;
+
+query II
+SELECT min(i), AGGREGATE(total) FROM main.identity_shadow;
+----
+7	7
+
+query II
+SELECT min(i), AGGREGATE(total) FROM temp.main.identity_shadow;
+----
+107	21
+
+statement ok
+ALTER VIEW identity_shadow RENAME TO identity_renamed;
+
+query II
+SELECT min(i), AGGREGATE(total) FROM identity_renamed;
+----
+107	21
+
+query II
+SELECT min(i), AGGREGATE(total) FROM identity_shadow;
+----
+7	7
+
+statement ok
+ALTER VIEW identity_renamed RENAME TO identity_shadow;
+
+statement ok
+DROP VIEW main.identity_shadow;
+
+query II
+SELECT min(i), AGGREGATE(total) FROM identity_shadow;
+----
+107	21
+
+statement ok
+DROP VIEW identity_shadow;
+
+statement error
+SELECT * FROM identity_shadow;
+----
+identity_shadow
+
+statement ok
+SET allow_parser_override_extension = 'default';
+
+query I
+SELECT AGGREGATE(total) FROM lifecycle_v;
+----
+7
+
+statement ok
+SET allow_parser_override_extension = 'fallback';
+
 # A simple TEMP declaration shadows the session view that exists when it
 # runs, including a session view created earlier in the same submission.
 statement ok
