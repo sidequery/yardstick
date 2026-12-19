@@ -1,6 +1,6 @@
 # Yardstick
 
-A DuckDB extension implementing Julian Hyde's "Measures in SQL" paper ([arXiv:2406.00251](https://arxiv.org/abs/2406.00251)).
+A DuckDB extension implementing [Measures in SQL](https://arxiv.org/abs/2406.00251) by Julian Hyde and John Fremlin.
 
 ## What is this?
 
@@ -126,7 +126,23 @@ SELECT
 FROM table;
 ```
 
-Yardstick automatically handles the grouping. All DuckDB aggregate functions are supported; non-decomposable aggregates (COUNT(DISTINCT), MEDIAN, PERCENTILE_*, QUANTILE_*, MODE) are recomputed from base rows at query time and support AT modifiers, but can be more expensive.
+Without an explicit grouping clause, adding a measure preserves the source rows. This includes distinct counts, medians, percentiles, quantiles and modes. Recomputing these from their contributing rows can cost more than evaluating a sum.
+
+On the native frontend, a SELECT can declare measures for a CTE or derived table. A formula may use other measures from the same projection, including quoted names and context shifts. Cycles are rejected.
+
+```sql
+WITH yearly AS (
+    SELECT year,
+           SUM(amount) AS MEASURE revenue,
+           COUNT(*) AS MEASURE orders,
+           ROUND(revenue / orders, 2) AS MEASURE average_order,
+           revenue AT (SET year = CURRENT year - 1) AS MEASURE prior_revenue
+    FROM sales
+)
+SELECT year, revenue, average_order, prior_revenue, revenue / revenue AT (ALL) AS share
+FROM yearly
+GROUP BY year ORDER BY year;
+```
 
 ### Querying Measures
 
@@ -136,6 +152,10 @@ SELECT
     AGGREGATE(measure_name) [AT modifier]
 FROM view_name;
 ```
+
+A bare measure uses the grouping context. `AGGREGATE(m)` also applies the query's visible filters. Use `m AT (VISIBLE)` to request that behavior explicitly. Native SQL also accepts expressions such as `(revenue - cost) AT (ALL)` and `AGGREGATE(revenue - cost)`. A terminal projection star evaluates exposed measures. A projection passed to an enclosing query can carry the measures forward for later evaluation.
+
+When a scalar query has no matching rows, a count measure returns zero. A sum over an empty input returns NULL. `AT (ALL)` still computes over the defining rows.
 
 ### Choosing Where Definitions Are Stored
 
@@ -168,6 +188,11 @@ in the selected table. These writes use ordinary attachment table operations in
 the caller's transaction, so `ROLLBACK` also rolls back definition changes. Source
 data is never copied or materialized.
 
+On the native frontend, Yardstick binds the expanded formulas before writing
+a definition. If a replacement fails validation, the previous definition
+remains available. An ordinary view that selects only dimensions from a
+managed view stays in DuckDB’s catalog and retains its original source.
+
 Definition writes update and verify that guard in the same transaction before
 changing a view. Competing writers can receive a transaction conflict and should
 retry in a fresh transaction. The attachment must provide atomic transactions,
@@ -187,12 +212,29 @@ VALUES ('', '', '', 'yardstick_guard_v1:' || uuid()::VARCHAR);
 In a later session, attach the same databases and set the same
 `yardstick_definition_table`; queries resolve the stored definitions automatically.
 The setting is session-local. Reattach source catalogs under the same names:
-Yardstick qualifies table references when saving definitions so later `USE` or
-`search_path` changes do not redirect them.
+Yardstick qualifies table and macro references when saving definitions so later
+`USE` or `search_path` changes do not redirect them. Names inside a macro body
+still follow DuckDB's own lookup rules. Qualify tables inside the macro too
+if its callers use different schemas.
 
 Configured definitions are resolved during binding, without creating duplicate
 native view entries. Inspect the selected table to list them; they do not appear
 in `duckdb_views()`. Ordinary unmanaged DuckDB views keep their usual behavior.
+
+This also applies to managed views that forward measures. Native
+`ALTER VIEW ... RENAME TO` requires a DuckDB catalog entry. To rename a
+managed view, create the new definition and drop the old one in the same
+transaction. Drop managed definitions explicitly before removing their
+schema or detaching their catalog. Those operations do not remove the
+rows in the definitions table.
+
+DuckDB searches its native catalog before Yardstick looks up a stored
+definition. This applies to both reads and drops. For example, with
+`search_path = 'main,aux'`, a native `aux.sales_v` wins over a stored
+`main.sales_v` for an unqualified `sales_v`. Use `main.sales_v` explicitly
+to select or drop the stored view. On the native frontend, views that call
+`AGGREGATE` resolve their inputs again after a replacement, including when
+read through a prepared statement.
 
 For a completely session-local store, use the temporary catalog:
 
@@ -237,15 +279,34 @@ the final cell grain, preserving averages, distinct counts, and `AT` contexts.
 | `AT (ALL expr)` | Total excluding ad hoc dimension | `AGGREGATE(revenue) AT (ALL MONTH(date))` |
 | `AT (SET dim = val)` | Fix dimension to specific value | `AGGREGATE(revenue) AT (SET year = 2022)` |
 | `AT (SET dim = expr)` | Fix dimension to expression | `AGGREGATE(revenue) AT (SET year = year - 1)` |
+| `AT (SET dim IN (...))` | Replace a dimension's restriction with membership in a list | `AGGREGATE(revenue) AT (SET region IN ('North', 'South'))` |
 | `AT (SET expr = val)` | Fix ad hoc dimension to value | `AGGREGATE(revenue) AT (SET MONTH(date) = 6)` |
 | `AT (WHERE cond)` | Pre-aggregation filter | `AGGREGATE(revenue) AT (WHERE region = 'US')` |
-| `AT (VISIBLE)` | Use query's WHERE clause | `AGGREGATE(revenue) AT (VISIBLE)` |
+| `AT (VISIBLE)` | Apply WHERE and join membership | `AGGREGATE(revenue) AT (VISIBLE)` |
 
 Modifiers within one `AT (...)` transform the context in written order.
 Separate `AT` clauses compose from the outside inward: `m AT (A B)` is
 equivalent to `m AT (B) AT (A)`. `WHERE` replaces the context, while `VISIBLE`
-adds the query's filters. A join does not restrict a measure by itself; a
-filter on a joined column applies to the rows it matches.
+adds the query's filters. An inner join removes unmatched rows from a visible
+measure. Repeated matches still count each original source row once.
+
+Computed dimensions work in ALL, SET and CURRENT. For example,
+`AT (SET month(event_day) = CURRENT month(event_day) - 1)` shifts a month
+number. Use `CURRENT(y + 1)` for an arithmetic expression. CURRENT preserves
+the dimension's type and yields NULL if Yardstick cannot establish a single
+value. It recognizes equality, singleton IN, equal BETWEEN bounds and
+repeated equal alternatives. Contradictory restrictions yield NULL in
+either order. A SET IN list with one distinct non-null value supplies
+that value to a later CURRENT, even if different expressions produced it.
+Choice comparisons use the dimension's collation and DuckDB's numeric
+conversions. For example, if two integers compare equal to one FLOAT,
+that comparison alone cannot supply a unique current integer. A rollup
+subtotal has no current value for a dimension it omits.
+
+A volatile SET choice belongs to the original group, even when SET
+replaces the last grouping key. Repeated uses of the same measure in
+one shifted expression share that choice. Yardstick rejects a shift
+that would distribute a volatile choice across independent evaluations.
 
 To retain unrelated query filters while shifting a dimension with `SET`, include
 `VISIBLE` explicitly:
@@ -265,11 +326,11 @@ drops a filter, as it does for `AT (ALL ...)`.
 
 ## Building
 
-On DuckDB builds with grammar-extension support, Yardstick recognizes `AS MEASURE`, `AT (...)`, and `CURRENT dimension` / `CURRENT(dimension)` through native PEG grammar rules. `LOAD yardstick` enables this adapter without setting `active_grammar_extensions`. Native references retain their expression spans and local relation scope, including quoted identifiers and CTE shadowing. `CURRENT` belongs to an AT SET or WHERE expression; ordinary SQL aliases and nested queries keep their own scope. Measure registration and context semantics remain shared with DuckDB 1.5.5.
+On DuckDB builds with grammar-extension support, Yardstick recognizes `AS MEASURE`, `AT (...)`, and `CURRENT dimension` / `CURRENT(dimension)` through native PEG grammar rules. `LOAD yardstick` enables this adapter without setting `active_grammar_extensions`. Native references retain their expression spans and local relation scope, including quoted identifiers and CTE shadowing. `CURRENT` belongs to an AT SET or WHERE expression. Ordinary SQL aliases and nested queries keep their own scope. See [DuckDB 1.5.5 compatibility](LIMITATIONS.md#3-relation-boundaries-and-compatibility) for the narrower legacy syntax.
 
 Native query traversal lowers CTE bodies, subqueries, and set-operation operands independently. Aggregate calls are discovered from expression nodes, including parenthesized `AT` operands and queries inside INSERT, UPDATE, DELETE, CREATE VIEW, CREATE TABLE AS, EXPLAIN, and COPY statements. Visible filters retain outer query correlations. Subquery projections group their outer column dependencies, while implicit measure projections preserve their column names. DuckDB 1.5.5 retains the compatibility parser; native forms whose source spans cannot be represented also use that path.
 
-The native frontend supports `DISTINCT`, `FILTER`, argument `ORDER BY`, `OVER`, and `EXPORT_STATE` on one-argument `AGGREGATE()` calls. DuckDB 1.5.5 retains its compatibility frontend; these call decorations require the native frontend. DuckDB's multiargument `aggregate(list, function_name)` remains ordinary DuckDB syntax.
+The native frontend supports `DISTINCT`, `FILTER`, argument `ORDER BY`, `OVER`, and `EXPORT_STATE` on `AGGREGATE()` calls naming a single measure. For a compound expression, decorate each call separately, as in `AGGREGATE(revenue) FILTER (WHERE region = 'US') - AGGREGATE(cost) FILTER (WHERE region = 'US')`. These call decorations require the native frontend. DuckDB's multiargument `aggregate(list, function_name)` remains ordinary DuckDB syntax.
 
 ```sql
 SELECT AGGREGATE(DISTINCT revenue),
@@ -290,10 +351,23 @@ Window argument ordering can mix source and joined input fields. When a join rep
 
 `AGGREGATE(measure) EXPORT_STATE` exports sufficient aggregate state for later finalization. A single aggregate produces DuckDB's native state; a derived measure produces a composite state carrying its aggregate leaves and scalar formula. `yardstick_finalize(state)` accepts either form. `yardstick_combine(left, right)` combines two states with matching formulas and aggregate types, then `yardstick_finalize` evaluates the result. DuckDB's own aggregate-specific export restrictions still apply.
 
+New composite states use the `yardstick_state_v2` layout. CASE, UNION and
+INSERT reject incompatible formulas even when the aggregates have identical
+types. Finalize each state first to mix the resulting values. Existing
+`yardstick_state_v1` columns remain readable and can be combined with
+matching v1 states. Re-export from the original inputs to use the new
+layout and its compatibility checks.
+
 ```sql
 SELECT yardstick_finalize(state)
 FROM (SELECT AGGREGATE(revenue) EXPORT_STATE AS state FROM sales);
 ```
+
+For a formula that combines current and prior periods, each aggregate state
+retains its own context. Finalization evaluates the formula after combining
+the matching states. Direct `yardstick_finalize(AGGREGATE(revenue) EXPORT_STATE)`
+also works. You can select a state with `CASE`, `IF` or `COALESCE`
+before passing it to `yardstick_finalize` or `yardstick_combine`.
 
 DuckDB 2.0.1 rejects `EXPORT_STATE` on aggregates with `DISTINCT`, including `AGGREGATE(DISTINCT measure) EXPORT_STATE`. DuckDB 2.0.0 allowed these exports, and combining the states counted values shared by multiple shards once per shard. Recompute from the combined base rows when global distinctness is required.
 
@@ -327,7 +401,8 @@ cleanup, prepared statement resolution, and modifier composition with TLC.
 
 ## Limitations
 
-See [LIMITATIONS.md](LIMITATIONS.md) for known issues and workarounds.
+See [known limits](LIMITATIONS.md), the [issue ledger](docs/measure-issues.md)
+and the [paper parity matrix](docs/measures-sql-paper-parity.md).
 
 Key limitations:
 - Window-defined measures with `AT (...)` must evaluate to a single value per context, or they error
@@ -338,7 +413,7 @@ Key limitations:
 
 ## References
 
-- Julian Hyde, "Measures in SQL" (2024). [arXiv:2406.00251](https://arxiv.org/abs/2406.00251)
+- Julian Hyde and John Fremlin, "Measures in SQL" (2024). [arXiv:2406.00251](https://arxiv.org/abs/2406.00251)
 - [DuckDB Extension Template](https://github.com/duckdb/extension-template)
 
 ## License
