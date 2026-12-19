@@ -1,0 +1,254 @@
+# name: test/sql/native_second_stars.test
+# description: Preserve parameter bindings and exposed column identities across measure projections.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table projection_facts(y int, d int, x int);
+
+statement ok
+insert into projection_facts values (1,1,10), (1,2,20), (2,1,40);
+
+# S05. The schema probe sees parameters inside the generated inline relation.
+statement ok
+prepare numbered as
+select y,sum(x) as measure rev from projection_facts where y=$1;
+
+query II
+execute numbered(1);
+----
+1	30
+
+query II
+execute numbered(2);
+----
+2	40
+
+statement ok
+prepare anonymous as
+select y,sum(x) as measure rev from projection_facts where y=? and d>=?;
+
+query II
+execute anonymous(1,2);
+----
+1	20
+
+# Modulo needs the supplied value's type at EXECUTE.
+statement ok
+prepare deferred as
+select y,sum(x) as measure rev from projection_facts where y=(? % 3);
+
+query II
+execute deferred(4);
+----
+1	30
+
+statement ok
+create view projection_metrics as
+select y,d,sum(x) as measure m,count(*) as measure n from projection_facts;
+
+# S12. Struct fields are ordinary dimensions even if their names match measures.
+statement ok
+create view projection_struct as
+select y,d,struct_pack(m:=d) as detail,sum(x) as measure m from projection_facts;
+
+query III rowsort
+with a as (select y,detail.m as k,m from projection_struct)
+select y,k,aggregate(m) from a;
+----
+1	1	10
+1	2	20
+2	1	40
+
+query I rowsort
+select k from (select s.detail.m as k from projection_struct s) x;
+----
+1
+1
+2
+
+query I rowsort
+select k from (select detail.detail.m as k from projection_struct detail) x;
+----
+1
+1
+2
+
+query I
+select k from (select main.projection_struct.m as k from projection_struct) x;
+----
+70
+
+# S13. Implicit suffixes belong to output positions in a derived relation.
+query I
+select m from (select 42 as m,m from projection_metrics) x;
+----
+42
+42
+42
+
+query II
+select m,m_1 from (select 42 as m,m from projection_metrics) x;
+----
+42	70
+
+query II
+select m,m_1 from (select y,d,m as m,n as m from projection_metrics) x;
+----
+70	3
+
+query II
+select metric,metric_1 from (select * from projection_metrics) x(yr,dd,metric,metric);
+----
+70	3
+
+# S14. A partial relation alias list keeps the trailing CTE column names.
+query II rowsort
+with a(yr,total) as (select y,m from projection_metrics where d=1)
+select z,aggregate(total) from a t(z);
+----
+1	10
+2	40
+
+statement error
+with a(yr,total) as (select y,m from projection_metrics where d=1)
+select t.m from a t(z);
+----
+does not have a column named
+
+# S34. Parentheses and aliases belong to the entire expanded projection.
+query IIII rowsort
+select (v.*) from projection_metrics v;
+----
+1	1	10	1
+1	2	20	1
+2	1	40	1
+
+query IIII rowsort
+select (*) from projection_metrics;
+----
+1	1	10	1
+1	2	20	1
+2	1	40	1
+
+query II
+select (columns('^m$')) as id, total: columns('^n$') from projection_metrics;
+----
+70	3
+
+query I
+from projection_metrics select columns('^m$') as revenue order by revenue;
+----
+70
+
+query II rowsort
+select ((columns(* exclude(d,n)))) as "col_\0" from projection_metrics order by col_y;
+----
+1	30
+2	40
+
+# S34. COLUMNS inside a scalar expression repeats the entire expression.
+query I
+select columns('^m$')+1 from projection_metrics;
+----
+71
+
+query III
+select y, (columns('^(m|n)$'))+1 as "val_\1" from projection_metrics order by val_n;
+----
+2	41	2
+1	31	3
+
+query II rowsort
+select columns(* exclude(d,n)) + 1 from projection_metrics;
+----
+2	31
+3	41
+
+query II
+select columns('^(m|n)$') + columns('^(m|n)$') from projection_metrics;
+----
+140	6
+
+query II
+select m,n from (
+    select abs(columns('^(m|n)$')::bigint) from projection_metrics
+) q;
+----
+70	3
+
+query II
+select columns('^m$')+1 from projection_metrics cross join (select 99 as m) ordinary;
+----
+71	100
+
+query III
+select 2 as amount, columns('^(m|n)$') + amount from projection_metrics;
+----
+2	72	5
+
+query I
+select greatest(*columns('^(m|n)$')) from projection_metrics;
+----
+70
+
+query II
+select 2 as threshold, greatest(*columns('^(m|n)$'),threshold) from projection_metrics;
+----
+2	70
+
+query I
+select aggregate(columns('^m$')) from projection_metrics where y=1;
+----
+30
+
+statement error
+select sum(columns('^m$')) from projection_metrics;
+----
+A bare measure cannot be used
+
+statement error
+with q as (select * from projection_metrics)
+select columns('^m$') at (all) from q;
+----
+Use explicit measure columns
+
+# S04. A qualified star supplies the same grouping columns as an explicit list.
+statement ok
+create schema projection_aux;
+
+statement ok
+create table projection_aux.projection_metrics as select 1 y,999 m;
+
+query III
+select b.*,aggregate(a.m) as total
+from projection_metrics a join projection_aux.projection_metrics b using(y);
+----
+1	999	30
+
+# S05. The same inline SELECT passes through the configured definition store.
+statement ok
+set yardstick_definition_table='temp.main.projection_defs';
+
+statement ok
+prepare stored as select y,sum(x) as measure rev from projection_facts where y=?;
+
+query II
+execute stored(1);
+----
+1	30
+
+statement ok
+prepare stored_deferred as
+select y,sum(x) as measure rev from projection_facts where y=abs($1);
+
+query II
+execute stored_deferred(-1);
+----
+1	30
+
+statement ok
+reset yardstick_definition_table;

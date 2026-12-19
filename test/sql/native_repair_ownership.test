@@ -1,0 +1,143 @@
+# name: test/sql/native_repair_ownership.test
+# description: Bind implicit measures to visible columns and qualified relation names.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE ownership_facts(y INTEGER, region VARCHAR, a INTEGER);
+
+statement ok
+INSERT INTO ownership_facts VALUES (1,'N',10), (1,'N',20), (1,'S',7), (2,'N',50);
+
+statement ok
+CREATE VIEW ownership_v AS
+SELECT y, region, sum(a) AS MEASURE m, count(*) AS MEASURE n FROM ownership_facts;
+
+# R25. A competing ordinary column makes the bare name ambiguous in every clause.
+statement error
+SELECT m+1 FROM ownership_v CROSS JOIN (SELECT 7 AS m) q;
+----
+Ambiguous reference
+
+statement error
+SELECT y FROM ownership_v CROSS JOIN (SELECT 7 AS m) q WHERE m>31;
+----
+Ambiguous reference
+
+statement error
+SELECT m FROM ownership_v CROSS JOIN (SELECT 7 AS m) q;
+----
+Ambiguous reference
+
+query II
+SELECT main.ownership_v.m, main.ownership_v.m+1 FROM ownership_v;
+----
+87	88
+
+statement error
+SELECT missing.ownership_v.m+1 FROM ownership_v;
+----
+missing
+
+statement error
+SELECT aggregate(missing.ownership_v.m) FROM ownership_v;
+----
+missing
+
+statement error
+SELECT aggregate(ownership_v.m) FROM ownership_v x;
+----
+ownership_v
+
+statement error
+SELECT aggregate(missing.m) FROM ownership_v;
+----
+missing
+
+statement error
+SELECT aggregate(m) FROM ownership_v CROSS JOIN (SELECT 7 AS m) q;
+----
+Ambiguous reference
+
+query I
+SELECT q.m+1 FROM ownership_v CROSS JOIN (SELECT 7 AS m) q;
+----
+8
+8
+8
+8
+
+# Distinct schemas can expose the same relation name. Never silently
+# choose one measure definition for both bindings.
+statement ok
+CREATE SCHEMA ownership_aux;
+
+statement ok
+CREATE VIEW ownership_aux.ownership_v AS
+SELECT y, sum(a*10) AS MEASURE m FROM main.ownership_facts;
+
+statement error
+SELECT main.ownership_v.m+1, ownership_aux.ownership_v.m+1
+FROM main.ownership_v CROSS JOIN ownership_aux.ownership_v;
+----
+distinct relation aliases
+
+query II
+SELECT a.m+1, b.m+1 FROM main.ownership_v a CROSS JOIN ownership_aux.ownership_v b;
+----
+88	871
+
+query II
+SELECT count(main.ownership_v.y), count(ownership_aux.ownership_v.y)
+FROM main.ownership_v CROSS JOIN ownership_aux.ownership_v;
+----
+16	16
+
+# R26. Column aliases name slots, even when a dimension takes a measure's old name.
+query I rowsort
+SELECT x.m+1 FROM ownership_v x(m,reg,val,cnt);
+----
+2
+2
+2
+3
+
+# Explicit AGGREGATE of that ordinary dimension follows the SUM fallback.
+query II
+SELECT aggregate(x.m), aggregate(x.val) FROM ownership_v x(m,reg,val,cnt);
+----
+5	87
+
+query I
+SELECT amount+1 FROM ownership_v x(yr,reg,amount,cnt);
+----
+88
+
+query III rowsort
+SELECT yr, x.amount, aggregate(cnt) FROM ownership_v x(yr,reg,amount,cnt);
+----
+1	37	3
+2	50	1
+
+query ITII rowsort
+SELECT * FROM ownership_v x(yr,reg,amount,cnt);
+----
+1	N	30	2
+1	S	7	1
+2	N	50	1
+
+query II rowsort
+SELECT yr, m FROM ownership_v x(yr);
+----
+1	37
+2	50
+
+# The untouched measure slot gets a suffix from DuckDB's duplicate-name rule.
+query II rowsort
+SELECT m, m_1 FROM ownership_v x(m);
+----
+1	37
+2	50

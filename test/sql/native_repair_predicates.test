@@ -1,0 +1,162 @@
+# name: test/sql/native_repair_predicates.test
+# description: Row contexts, aliases and lexically captured measure references.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table predicate_sales(y int, region varchar, a int);
+
+statement ok
+insert into predicate_sales values (1,'N',10),(1,'N',20),(1,'S',7),(2,'N',50);
+
+statement ok
+create view predicate_v as
+select y, region, sum(a) as measure m, count(*) as measure n from predicate_sales;
+
+# R27. Shift only y, retaining the row's region. Predicate-only measures
+# must not turn the final SELECT into a grouped query.
+query I
+select count(*) from predicate_v where (m+n) at(all y)>31;
+----
+3
+
+query I rowsort
+select y from predicate_v where m at(all)>0;
+----
+1
+1
+1
+2
+
+query I rowsort
+select y from predicate_v where m at(set y=1)>28;
+----
+1
+1
+2
+
+# R28. An alias is evaluated in the context of its consuming clause.
+query II rowsort
+select y,m as m from predicate_v having (m+n) at(all)>80;
+----
+1	37
+2	50
+
+query II
+select y,m as m from predicate_v where region='N' having aggregate(m+n)>35;
+----
+2	50
+
+query II
+select y,m as total from predicate_v where region='N' having aggregate(total)>31;
+----
+2	50
+
+query II
+select y,m as total from predicate_v where region='N' having aggregate(total) at(visible)>31;
+----
+2	50
+
+query II
+select y,aggregate(m) as m from predicate_v where region='N' having aggregate(m)>31;
+----
+2	50
+
+query II
+select y,m as m from predicate_v order by (m+n) at(all),y desc;
+----
+2	50
+1	37
+
+query II rowsort
+select y,m as m from predicate_v having m at(all)>80;
+----
+1	37
+2	50
+
+query II
+select y,m+1 as x from predicate_v where x>32;
+----
+2	51
+
+query III
+select y,m as total,total+1 as x from predicate_v where x>32;
+----
+2	50	51
+
+query II rowsort
+select y,m as revenue from predicate_v having (revenue+n) at(all)>80;
+----
+1	37
+2	50
+
+query II rowsort
+select y,m+1 as m from predicate_v having (m+n) at(all)>91;
+----
+1	38
+2	51
+
+# R29. DuckDB exposes the computed dimension using its expression name.
+statement ok
+create view predicate_computed as select y+1, sum(a) as measure m from predicate_sales;
+
+query I
+select count(*) from predicate_computed where m>40;
+----
+1
+
+# R31. Nested queries and lambdas can capture a measure. A local alias
+# or parameter with the same name must remain local.
+query I rowsort
+select y from predicate_v v where exists(select 1 where v.m>10);
+----
+1
+1
+2
+
+query I
+select count(*) from predicate_v v where exists(select 1 from (select 1 as m) v where v.m>10);
+----
+0
+
+query I
+select count(*) from predicate_v where exists(select 1 from (select 1 as k) d where m>10);
+----
+3
+
+query I
+select count(*) from predicate_v where exists(select 1 from (select 1 as m) d where m>10);
+----
+0
+
+query II rowsort
+select y,(select v.m + 1) from predicate_v v;
+----
+1	38
+2	51
+
+query IT rowsort
+select y,list_transform([1,2],lambda x:x+m) from predicate_v;
+----
+1	[38, 39]
+2	[51, 52]
+
+query T
+select distinct list_transform([1,2],lambda m:m+1) from predicate_v;
+----
+[2, 3]
+
+query I rowsort
+select y from predicate_v where list_contains(list_transform([1,2],lambda x:x+m),31);
+----
+1
+1
+
+query II rowsort
+select y,aggregate([m,n],'sum') from predicate_v;
+----
+1	40
+2	51

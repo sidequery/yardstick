@@ -1,0 +1,112 @@
+# name: test/sql/native_second_captures.test
+# description: Ownership of correlated aggregates, local names and lambda captures
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table capture_facts(y int, region varchar, a int);
+
+statement ok
+insert into capture_facts values (1,'N',10),(1,'N',20),(1,'S',7),(2,'N',50);
+
+statement ok
+create view capture_metrics as
+select y,region,sum(a) as measure m,count(*) as measure n from capture_facts;
+
+# S28. SQL aggregates over outer references alone belong to the outer SELECT.
+query TI rowsort
+select region,aggregate(m)+(select sum(y)) from capture_metrics;
+----
+N	84
+S	8
+
+query III
+select aggregate(m)+(select sum(y)),m+(select count(y)),m+(select max(v.y)) from capture_metrics v;
+----
+92	91	89
+
+query I rowsort
+select m+(select max(k+v.y) from (select 1 k) d) from capture_metrics v;
+----
+39
+53
+
+# S29. Struct fields and lambda parameters can shadow an outer qualifier.
+query IT
+select (select v.m from (select {'m':8} as v) d),
+       (select list_transform([{'m':10}],lambda v:v.m)) from capture_metrics v;
+----
+8	[10]
+8	[10]
+8	[10]
+8	[10]
+
+# S31. Bind a lateral input under its outer relation to distinguish captures.
+query II rowsort
+select y,(select m+1 from (select 1 as q where v.y>0) d) from capture_metrics v;
+----
+1	38
+2	51
+
+query I
+select (select m+1 from (select 1 as m where v.y>0) d) from capture_metrics v;
+----
+2
+2
+2
+2
+
+# S32. A capture belongs to the result group, even if that group has no rows.
+query TI
+select list_transform([1,2],lambda x:x+n),n from capture_metrics where false;
+----
+[5, 6]	4
+
+query IT rowsort
+select y,list_transform([1,2],lambda x:x+m) from capture_metrics group by rollup(y);
+----
+1	[38, 39]
+2	[51, 52]
+NULL	[88, 89]
+
+# S33. Keep explicit modifiers and nested expressions outside the lambda body.
+query ITTT rowsort
+select y,(select list_transform([1,2],lambda x:x+m)),
+       list_transform([1,2],lambda x:x+aggregate(m)),
+       list_transform([1,2],lambda x:x+m at(all))
+from capture_metrics;
+----
+1	[38, 39]	[38, 39]	[88, 89]
+2	[51, 52]	[51, 52]	[88, 89]
+
+query IT rowsort
+select y,list_transform([1,2],lambda x:x+m+n) from capture_metrics;
+----
+1	[41, 42]
+2	[52, 53]
+
+query IITTT rowsort
+select y,m as total,list_transform([1,2],lambda x:x+total),
+       (select list_transform([1,2],lambda x:x+aggregate(v.m)) from (select 1 as q) d),
+       (select list_transform([1,2],lambda x:x+m at(all)))
+from capture_metrics v where region='N';
+----
+1	37	[38, 39]	[31, 32]	[88, 89]
+2	50	[51, 52]	[51, 52]	[88, 89]
+
+query I rowsort
+select y from capture_metrics where exists(
+    select 1 where list_contains(list_transform([1,2],lambda x:x+m),31));
+----
+1
+1
+
+query IT rowsort
+select y,(select list_transform([1,2],lambda x:x+aggregate(v.m))
+          from (select 1 k where v.y>0) d) from capture_metrics v;
+----
+1	[38, 39]
+2	[51, 52]

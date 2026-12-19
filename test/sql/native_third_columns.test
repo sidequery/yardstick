@@ -1,0 +1,178 @@
+# name: test/sql/native_third_columns.test
+# description: Expanded projection and clause bindings retain exposed column identities.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table slot_facts(y int,d int,x int);
+
+statement ok
+insert into slot_facts values (1,1,10),(1,2,20),(2,1,40);
+
+statement ok
+create view slot_v as
+select y,d,sum(x) as measure m,count(*) as measure n from slot_facts;
+
+# T40. Deduplicate a CTE's own output before applying a caller's alias list.
+query II rowsort
+with a(k,k) as (select y,m from slot_v) select * from a t(x);
+----
+1	30
+2	40
+
+query I
+with a as (select y as k,m as k from slot_v) select t.k_1 from a t(x);
+----
+70
+
+statement error
+with a(k,k) as (select y,m from slot_v) select k from a t(x);
+----
+Referenced column "k" not found
+
+# T41. Struct stars name each field before suffixing duplicate outputs.
+statement ok
+create view slot_struct as
+select struct_pack(m:=d,n:=x) as detail,sum(x) as measure m from slot_facts;
+
+query I
+select m_1 from (select detail.*,m from slot_struct) q;
+----
+70
+
+query III rowsort
+select * from (select detail.*,m from slot_struct) q;
+----
+1	10	10
+1	40	40
+2	20	20
+
+# T42. Pattern functions expand to the same slots as COLUMNS.
+query I
+select * like 'm' from slot_v;
+----
+70
+
+query I
+select v.* ilike 'M' from slot_v v;
+----
+70
+
+query I
+select * glob 'm' from slot_v;
+----
+70
+
+query II
+select * similar to 'm|n' from slot_v;
+----
+70	3
+
+# T43. Each WHERE comparison runs in row context. Multiple tests use AND.
+query II
+select y,m from slot_v where columns('^m$')>20;
+----
+2	40
+
+query II
+select y,m from slot_v where columns('^m$') is null;
+----
+
+query III rowsort
+select y,d,m from slot_v where columns('^(m|n)$')>0;
+----
+1	1	10
+1	2	20
+2	1	40
+
+query II
+select y,m from slot_v where columns('^(m|n)$')>1;
+----
+
+query III rowsort
+select y,d,m from slot_v where columns('^m$')>10 and columns('^n$')>0;
+----
+1	2	20
+2	1	40
+
+query II
+select y,m from slot_v order by columns('^m$') desc;
+----
+2	40
+1	30
+
+query III
+select y,d,m from slot_v order by columns('^(d|m)$') desc nulls last;
+----
+1	2	20
+2	1	40
+1	1	10
+
+# T44. Star inputs include measure dependencies of previous SELECT aliases.
+query III rowsort
+select y,m as k,* exclude(m,n,y) replace(k+1 as d) from slot_v;
+----
+1	30	31
+2	40	41
+
+query III rowsort
+select y,m as k,columns(* exclude(m,n,y) replace(k+1 as d)) from slot_v group by all;
+----
+1	30	31
+2	40	41
+
+query III rowsort
+select y,m as k,columns('^d$')+k from slot_v;
+----
+1	10	11
+1	20	22
+2	40	41
+
+# T45. UNPACK supplies the original argument names to struct_pack.
+query T
+select struct_pack(*columns('m|n')) from slot_v;
+----
+{'m': 70, 'n': 3}
+
+query IT rowsort
+select y,struct_pack(*columns('m|n')) from slot_v;
+----
+1	{'m': 30, 'n': 2}
+2	{'m': 40, 'n': 1}
+
+# A whole row includes every field. Static field access retains the grain
+# of the requested columns and respects a shadowing input column.
+query T rowsort
+select t from slot_v t;
+----
+{'y': 1, 'd': 1, 'm': 10, 'n': 1}
+{'y': 1, 'd': 2, 'm': 20, 'n': 1}
+{'y': 2, 'd': 1, 'm': 40, 'n': 1}
+
+query T rowsort
+select list_value(t) from slot_v t;
+----
+[{'y': 1, 'd': 1, 'm': 10, 'n': 1}]
+[{'y': 1, 'd': 2, 'm': 20, 'n': 1}]
+[{'y': 2, 'd': 1, 'm': 40, 'n': 1}]
+
+query III
+select (t).m,t['m'],struct_extract(t,'m') from slot_v t;
+----
+70	70	70
+
+query II rowsort
+select (t).y,t['m'] from slot_v t;
+----
+1	30
+2	40
+
+query I rowsort
+select (detail).m from slot_struct detail;
+----
+1
+1
+2

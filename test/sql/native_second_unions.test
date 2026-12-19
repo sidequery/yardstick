@@ -1,0 +1,96 @@
+# name: test/sql/native_second_unions.test
+# description: Measure UNION payloads respect lambda scope and equivalent formulas.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE union_facts AS SELECT * FROM (VALUES (1,10),(1,20),(2,40),(2,80)) f(y,x);
+
+# S35. A lambda parameter shadows the row column y, and its binding ends
+# before the next argument or aggregate. Free references still read facts.
+statement ok
+CREATE VIEW union_lambda AS
+SELECT y,SUM(list_sum(list_transform([x],lambda y:y+1))) AS MEASURE m,
+       SUM(list_sum(list_transform([x],lambda n:n+y))) AS MEASURE captured
+FROM union_facts WHERE y=1
+UNION ALL
+SELECT y,SUM(list_sum(list_transform([x],lambda y:y+1))) AS MEASURE m,
+       SUM(list_sum(list_transform([x],lambda n:n+y))) AS MEASURE captured
+FROM union_facts WHERE y=2;
+
+query III rowsort
+SELECT y,AGGREGATE(m),AGGREGATE(captured) FROM union_lambda GROUP BY y;
+----
+1	32	32
+2	122	124
+
+# S35. Nested lambdas retain outer parameters and restore the inner scope.
+statement ok
+CREATE VIEW union_nested_lambda AS
+SELECT y,SUM(list_sum(list_transform([x],lambda n:
+       list_sum(list_transform([1],lambda y:y+n))+y))) AS MEASURE m
+FROM union_facts WHERE y=1
+UNION ALL
+SELECT y,SUM(list_sum(list_transform([x],lambda n:
+       list_sum(list_transform([1],lambda y:y+n))+y))) AS MEASURE m
+FROM union_facts WHERE y=2;
+
+query II rowsort
+SELECT y,AGGREGATE(m) FROM union_nested_lambda GROUP BY y;
+----
+1	34
+2	126
+
+# S39. Identifiers compare case-insensitively even in a generated input name.
+statement ok
+CREATE VIEW union_identifier_case AS
+SELECT y,SUM(x) AS MEASURE m FROM union_facts
+UNION ALL
+SELECT y,sum(X) AS MEASURE M FROM union_facts;
+
+query II rowsort
+SELECT y,AGGREGATE(m) FROM union_identifier_case GROUP BY y;
+----
+1	60
+2	240
+
+# S39. The AT suffix is part of the formula, independent of whitespace and comments.
+statement ok
+CREATE VIEW union_at_spacing AS
+SELECT y,SUM(x) AS MEASURE m,m AT (SET y=y-1) AS MEASURE prev FROM union_facts WHERE y=1
+UNION ALL
+SELECT y,SUM(x) AS MEASURE m,M at (set Y = (y /* previous */ - 1)) AS MEASURE prev FROM union_facts WHERE y=2;
+
+query III rowsort
+SELECT y,AGGREGATE(m),AGGREGATE(prev) FROM union_at_spacing GROUP BY y;
+----
+1	30	NULL
+2	120	30
+
+# S39. Distinct strings and genuinely different contexts must not compare equal.
+statement error
+CREATE VIEW union_distinct_strings AS
+SELECT y,SUM(CASE WHEN 'A'='A' THEN x ELSE 0 END) AS MEASURE m FROM union_facts
+UNION ALL
+SELECT y,SUM(CASE WHEN 'a'='A' THEN x ELSE 0 END) AS MEASURE m FROM union_facts;
+----
+identical dimensions and formulas
+
+statement error
+CREATE VIEW union_distinct_contexts AS
+SELECT y,SUM(x) AS MEASURE m,m AT (SET y=y-1) AS MEASURE p FROM union_facts
+UNION ALL
+SELECT y,SUM(x) AS MEASURE m,m AT (SET y=y+1) AS MEASURE p FROM union_facts;
+----
+identical dimensions and formulas
+
+statement error
+CREATE VIEW union_context_literals AS
+SELECT y,SUM(x) AS MEASURE m,m AT (WHERE 'A'='A') AS MEASURE p FROM union_facts
+UNION ALL
+SELECT y,SUM(x) AS MEASURE m,m AT (WHERE 'a'='A') AS MEASURE p FROM union_facts;
+----
+identical dimensions and formulas

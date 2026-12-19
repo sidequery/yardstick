@@ -1,0 +1,249 @@
+# name: test/sql/native_fourth_scopes.test
+# description: Preserve alias and correlated expression ownership during query lowering
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table capture_rows(y int,r varchar,a int);
+
+statement ok
+insert into capture_rows values (1,'N',10),(1,'N',20),(1,'S',7),(2,'N',50);
+
+statement ok
+create view v as select y,r,sum(a) as measure m,count(*) as measure n from capture_rows;
+
+# A local lambda parameter cannot supply a grouping key. Retain actual
+# dependencies on the input, even inside an otherwise constant lambda.
+query IIT
+select m,aggregate(m) at(all),list_transform([1],lambda y:y+1) from v;
+----
+87	87	[2]
+
+query IT rowsort
+select m,list_transform([1],lambda d:y+d) from v;
+----
+37	[2]
+50	[3]
+
+# F57. AGGREGATE sees the input even when a clause expression would
+# have selected the identically named output.
+query II
+select y,m as n from v having aggregate(n)>2;
+----
+1	37
+
+query II
+select y,m as n from v order by aggregate(n);
+----
+2	50
+1	37
+
+query II
+select y,m+1 as n from v having aggregate(n)>2;
+----
+1	38
+
+query II
+select y,m as n from v having aggregate(n) at(all)>10;
+----
+
+query II rowsort
+select y,m as n from v having n at(all)>10;
+----
+1	37
+2	50
+
+query II
+select y,m as n from v having aggregate(n+1)>3;
+----
+1	37
+
+query II
+select y,m as n from v having n>40;
+----
+2	50
+
+statement ok
+create sequence alias_seq;
+
+query II
+select y,m+nextval('alias_seq') as n from v having aggregate(n)>2;
+----
+1	38
+
+query I
+select nextval('alias_seq');
+----
+2
+
+query II
+select y,m+nextval('alias_seq')*0 as n from v order by aggregate(n);
+----
+2	50
+1	37
+
+query I
+select nextval('alias_seq');
+----
+5
+
+# F58. The volatile scan can live behind a view or table macro.
+statement ok
+create sequence replay_seq;
+
+statement ok
+create view ticks as select nextval('replay_seq') as i;
+
+statement ok
+create macro tick_rows() as table select nextval('replay_seq') as i;
+
+statement error
+select y,m+(select i from ticks) as z,z-z from v;
+----
+Cannot reuse a volatile
+
+statement error
+select y,m+(select i from tick_rows()) as z,z-z from v;
+----
+Cannot reuse a volatile
+
+statement error
+select y,m+(select i from ticks) as z from v having z>0;
+----
+Cannot reuse a volatile
+
+query I
+select nextval('replay_seq');
+----
+1
+
+query III rowsort
+select y,m+(select i from (select 1 as i) d) as z,z-z from v;
+----
+1	38	0
+2	51	0
+
+# F59. The child supplies the unqualified y in the filter and SET value.
+query III rowsort
+select y,(select aggregate(v.m) filter(where y=1) from (select 1 as y) d),
+         (select aggregate(v.m) filter(where d.y=1) from (select 1 as y) d) from v group by y;
+----
+1	37	37
+2	50	50
+
+query III rowsort
+select y,(select v.m at(set y=y) from (select 1 as y) d),
+         (select v.m at(set y=d.y) from (select 1 as y) d) from v group by y;
+----
+1	37	37
+2	37	37
+
+query III rowsort
+select y,(select aggregate(o.m) filter(where y=1) from (select 1 as y where o.y>0) d),
+         (select o.m at(set y=y) from (select 1 as y where o.y>0) d) from v o group by y;
+----
+1	37	37
+2	50	37
+
+# F60. A capture can cross several SELECTs, including a separate
+# aggregation over a different binding of the same measure view.
+query II rowsort
+select y,(select aggregate(i.m)+(select aggregate(o.m)) from v i) from v o;
+----
+1	124
+2	137
+
+query II rowsort
+select y,(select aggregate(i.m)+(select aggregate(o.m)) from v i) from v o group by y;
+----
+1	124
+2	137
+
+query II rowsort
+select y,(select (select aggregate(o.m))) from v o where o.r='N';
+----
+1	30
+2	50
+
+query II rowsort
+select y,(select i.m+o.m from v i) from v o;
+----
+1	124
+2	137
+
+query II rowsort
+select y,(select aggregate(i.m)+o.m from v i where i.r='N') from v o;
+----
+1	117
+2	130
+
+query III rowsort
+select y,(select aggregate(i.m)+(select o.m at(set y=y) from (select 1 y) d) from v i),
+         (select i.m at(all)+aggregate(o.m) from v i) from v o;
+----
+1	124	124
+2	124	137
+
+query II rowsort
+select y,(select aggregate(i.m)+((o.m+o.n)) at(all) from v i) from v o;
+----
+1	178
+2	178
+
+# F62. A child FROM with no y still leaves an unqualified outer key.
+query II rowsort
+select m,(select y from (select 1 x) d) from v;
+----
+37	1
+50	2
+
+query II rowsort
+select m,(select sum(x+y) from (select 1 x) d) from v;
+----
+37	2
+50	3
+
+query II
+select m,(select y from (select 1 y) d) from v;
+----
+87	1
+
+# F63. QUALIFY uses a grouped input first and otherwise the output
+# alias, including aliases of compound measure expressions.
+statement error
+select y,m+nextval('replay_seq') as n from v qualify n>40 and row_number() over(order by y)>0;
+----
+Cannot reuse a volatile
+
+query I
+select nextval('replay_seq');
+----
+2
+
+query II
+select y,m+1 as n from v qualify n>40 and row_number() over(order by y)>0;
+----
+2	51
+
+query II
+select y,aggregate(m) as n from v qualify n>40 and row_number() over(order by y)>0;
+----
+2	50
+
+query II
+select y,m as n from v qualify n>40 and row_number() over(order by y)>0;
+----
+2	50
+
+query II
+select y,m+1 as z from v qualify z>40 and row_number() over(order by y)>0;
+----
+2	51
+
+query II
+select y as yr,m+1 as y from v group by y qualify y=1 and row_number() over(order by yr)>0;
+----
+1	38

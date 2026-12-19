@@ -1,0 +1,111 @@
+# name: test/sql/native_repair_formulas.test
+# description: Catalog aggregates and decorated sibling formulas in AS MEASURE declarations.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table formula_facts(y int, region varchar, a int);
+
+statement ok
+insert into formula_facts values (1,'N',10),(1,'N',20),(1,'S',7),(2,'N',50);
+
+# R34. Catalog aggregates outside the compatibility list must keep AT.
+# The base column a also names a sibling, but aggregate inputs are row expressions.
+statement ok
+create view formula_catalog as
+select y, sum(a) as measure a,
+       approx_count_distinct(a) as measure cards,
+       cards at (all) as measure total_cards,
+       count_if(a >= 10) as measure qualifying,
+       qualifying at (all) as measure total_qualifying
+from formula_facts;
+
+query IIIIIII rowsort
+select y, aggregate(cards), aggregate(total_cards), aggregate(cards) at (all),
+       aggregate(qualifying), aggregate(total_qualifying), aggregate(qualifying) at (all)
+from formula_catalog group by y;
+----
+1	3	4	4	2	3	3
+2	1	4	4	1	3	3
+
+statement error
+create view formula_scalar as
+select y, abs(a) at (all) as measure bad from formula_facts;
+----
+AT in AS MEASURE requires a measure containing an aggregate
+
+# R35. Single and compound calls apply each argument's context and FILTER.
+statement ok
+create view formula_calls as
+select y, sum(a) as measure m, count(*) as measure n,
+       aggregate(m) filter (where y=1) as measure only_one,
+       aggregate(m-n) as measure delta,
+       aggregate(m-n) at (all) as measure total_delta,
+       aggregate(m-n) filter (where region='N') at (all) as measure north_delta,
+       aggregate(only_one) filter (where region='N') as measure north_one,
+       2 * aggregate(m at (all) /* ) */ - n) as measure mixed
+from formula_facts;
+
+query IIIIIII rowsort
+select y, aggregate(only_one), aggregate(delta), aggregate(total_delta),
+       aggregate(north_delta), aggregate(north_one), aggregate(mixed)
+from formula_calls group by y;
+----
+1	37	34	83	77	30	168
+2	NULL	49	83	77	NULL	172
+
+# R35. DISTINCT and call ordering survive expansion alongside a declaration filter.
+statement ok
+create view formula_order as
+select y, count(region) as measure regions,
+       aggregate(distinct regions) as measure unique_regions,
+       first(a order by a asc) filter (where a >= 10) as measure smallest,
+       aggregate(smallest order by a desc) as measure largest
+from formula_facts;
+
+query IIIII rowsort
+select y, aggregate(regions), aggregate(unique_regions), aggregate(smallest), aggregate(largest)
+from formula_order group by y;
+----
+1	3	2	10	20
+2	1	1	50	50
+
+# R35. Unsupported call shapes fail when the definition is created.
+statement error
+create view formula_no_aggregate as
+select y, aggregate(y) as measure bad from formula_facts;
+----
+AGGREGATE in AS MEASURE requires a measure containing an aggregate
+
+statement error
+create view formula_nested as
+select y, sum(a) as measure m, aggregate(aggregate(m)) as measure bad from formula_facts;
+----
+Nested AGGREGATE
+
+statement error
+create view formula_window as
+select y, sum(a) as measure m, aggregate(m) over (partition by y) as measure bad from formula_facts;
+----
+AGGREGATE OVER is unsupported
+
+statement error
+create view formula_export as
+select y, sum(a) as measure m, aggregate(m) export_state as measure bad from formula_facts;
+----
+AGGREGATE EXPORT_STATE is unsupported
+
+statement error
+create view formula_missing_arg as
+select y, count(*) as measure n, aggregate(distinct n) as measure bad from formula_facts;
+----
+DISTINCT in AS MEASURE requires an aggregate with arguments
+
+statement error
+create view formula_inherited as
+select y, aggregate(m) filter(where y=1) as measure bad from formula_calls;
+----
+Decorated AGGREGATE over inherited AS MEASURE formulas is unsupported

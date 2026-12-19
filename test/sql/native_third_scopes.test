@@ -1,0 +1,195 @@
+# name: test/sql/native_third_scopes.test
+# description: Preserve the owning SELECT and lexical bindings when lifting a measure
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table scope_facts(y int,r varchar,a int);
+
+statement ok
+insert into scope_facts values (1,'N',10),(1,'N',20),(1,'S',7),(2,'N',50);
+
+statement ok
+create view scope_v as select y,r,sum(a) as measure m,count(*) as measure n from scope_facts;
+
+# T46. Inlining an alias must not advance a sequence once per reference.
+statement ok
+create sequence scope_seq;
+
+statement ok
+create macro scope_tick() as nextval('scope_seq');
+
+statement error
+select y,m+nextval('scope_seq') as z,z-z from scope_v;
+----
+Cannot reuse a volatile
+
+statement error
+select y,m+nextval('scope_seq') as z,aggregate(z)-aggregate(z) from scope_v;
+----
+Cannot reuse a volatile
+
+statement error
+select y,aggregate(m)+nextval('scope_seq') as z,z from scope_v;
+----
+Cannot reuse a volatile
+
+statement error
+select y,m+scope_tick() as z from scope_v where z>0;
+----
+Cannot reuse a volatile
+
+statement error
+select y,m+(select nextval('scope_seq')) as z from scope_v having z>0;
+----
+Cannot reuse a volatile
+
+statement error
+select y,m at(set y=nextval('scope_seq')) as z,z from scope_v;
+----
+Cannot reuse a volatile
+
+statement error
+select y,m+nextval('scope_seq') as n from scope_v order by n+1;
+----
+Cannot reuse a volatile
+
+query I
+select nextval('scope_seq');
+----
+1
+
+# A direct ORDER BY key reads the output slot and does not replay it.
+query I
+select count(*) from (select y,m+nextval('scope_seq') as z from scope_v order by z);
+----
+2
+
+query I
+select nextval('scope_seq');
+----
+4
+
+# T47. Resolve the free variables in the alias definition before substitution.
+query IIT rowsort
+select y,m as z,list_transform([1,2],lambda m:z+m) from scope_v;
+----
+1	37	[38, 39]
+2	50	[51, 52]
+
+query II rowsort
+select y,m as z from scope_v where exists(select 1 from (select 10 m) d where z>20);
+----
+1	37
+2	50
+
+query II rowsort
+select y,m as z from scope_v where list_contains(list_transform([1,2],lambda m:z+m),31);
+----
+1	37
+
+query III rowsort
+select y,m as z,(select z+1 from (select 10 m) d) from scope_v;
+----
+1	37	38
+2	50	51
+
+statement error
+select y,m as z from scope_v v where exists(select 1 from (select 10 m) v where z>20);
+----
+shadowed relation
+
+# T48. A lifted aggregate may not reinterpret an element as a column.
+statement error
+select y,list_transform([1,2],lambda m:aggregate(m)) from scope_v;
+----
+cannot depend on a lambda parameter
+
+statement error
+select y,list_transform([1,2],lambda y:aggregate(m) filter(where y=1)) from scope_v;
+----
+cannot depend on a lambda parameter
+
+statement error
+select y,list_transform([1,2],lambda y:m at(set y=y)) from scope_v;
+----
+cannot depend on a lambda parameter
+
+statement error
+select y,(select list_transform([1,2],lambda y:v.m at(set y=y))) from scope_v v;
+----
+cannot depend on a lambda parameter
+
+query IT rowsort
+select y,list_transform([1,2],lambda m:m+aggregate(v.m)) from scope_v v;
+----
+1	[38, 39]
+2	[51, 52]
+
+query ITT rowsort
+select y,list_transform([{'m':1}],lambda v:v.m),list_transform([{'m':1}],lambda v:(v).m)
+from scope_v v;
+----
+1	[37]	[1]
+2	[50]	[1]
+
+# T49. The outer SELECT supplies grouping, visible filters and row predicates.
+query II rowsort
+select y,(select aggregate(v.m)) from scope_v v where r='N';
+----
+1	30
+2	50
+
+query III rowsort
+select y,(select aggregate(m)),(select aggregate(v.m+n)) from scope_v v group by y;
+----
+1	37	40
+2	50	51
+
+query II rowsort
+select y,aggregate(m) as x from scope_v where (select x)>20;
+----
+1	30
+2	50
+
+query II rowsort
+select y,aggregate(m) as x from scope_v where exists(select 1 where x>20);
+----
+1	30
+2	50
+
+query II rowsort
+select y,(select aggregate(i.m)+aggregate(o.m) from scope_v i where i.r='N')
+from scope_v o;
+----
+1	117
+2	130
+
+statement error
+select y,(select aggregate(i.m+o.m) from scope_v i where i.r='N') from scope_v o;
+----
+Use separate AGGREGATE calls
+
+query II rowsort
+select y,(select aggregate(v.m) filter(where r='N') from (select 1 as k) d)
+from scope_v v;
+----
+1	30
+2	50
+
+# T53. Later aliases and lambda-local names cannot hide input dimensions.
+query III rowsort
+select y,m+length(r),m as r from scope_v;
+----
+1	31	30
+1	8	7
+2	51	50
+
+query IIT rowsort
+select y,m as z,list_transform([1,2],lambda z:z+1) from scope_v;
+----
+1	37	[2, 3]
+2	50	[2, 3]

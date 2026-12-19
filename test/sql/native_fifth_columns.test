@@ -1,0 +1,182 @@
+# name: test/sql/native_fifth_columns.test
+# description: Resolve selectors, statically chosen fields and names before lowering measures.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table selector_facts(y int,d int,x int);
+
+statement ok
+insert into selector_facts values (1,1,10),(1,2,20),(2,1,40);
+
+statement ok
+create view selector_v as select y,d,sum(x) as measure m,count(*) as measure n from selector_facts;
+
+# V35. Each expanded DISTINCT ON key sees the evaluated measure.
+query II
+select distinct on(columns('^m$')) y,d from selector_v order by y,d;
+----
+1	1
+1	2
+2	1
+
+query II
+select distinct on(columns('^(m|n)$')+1) y,d from selector_v order by y,d;
+----
+1	1
+1	2
+2	1
+
+query II
+select distinct on(* like 'm') y,d from selector_v order by y,d;
+----
+1	1
+1	2
+2	1
+
+query II
+select distinct on(* exclude(y,d,n)) y,d from selector_v order by y,d;
+----
+1	1
+1	2
+2	1
+
+# V36. Preserve direction on selected keys and WHERE's row context.
+query II
+select y,d from selector_v order by * like 'm' desc,y,d limit 1;
+----
+2	1
+
+query II
+select y,d from selector_v t order by t.* exclude(y,d,n) desc,y,d limit 1;
+----
+2	1
+
+query II rowsort
+select y,d from selector_v where * like 'm';
+----
+1	1
+1	2
+2	1
+
+statement error
+select y,d from selector_v where * exclude(y,d,n);
+----
+STAR expression is not allowed
+
+# V37. Static ordinals and folded names select one column of a relation.
+query IIII
+select struct_extract_at(t,3),struct_extract(t,'m'::varchar),t['m'::varchar],t[lower('M')]
+from selector_v t;
+----
+70	70	70	70
+
+query II
+select count(struct_extract_at(t,1)),count(struct_extract(t,'y'::varchar)) from selector_v t;
+----
+3	3
+
+statement error
+select count(struct_extract_at(t,3)) from selector_v t;
+----
+A bare measure cannot be used
+
+# V38. REPLACE inside scalar and unpacked COLUMNS retains its dependencies.
+query III
+select 100 as k,columns(* exclude(y,d) replace(k+1 as m))+1 from selector_v;
+----
+100	102	4
+
+query III
+select 100 as k,columns(* exclude(y,d) replace(k+1 as n))+1 from selector_v;
+----
+100	71	102
+
+query II
+select "((k + 1) + 1)",n
+from (select 100 as k,columns(* exclude(y,d) replace(k+1 as m))+1 from selector_v);
+----
+102	4
+
+query II
+select columns(* exclude(y,d) replace(aggregate(m) as m))+1 from selector_v;
+----
+71	4
+
+query I
+select greatest(*columns(* exclude(y,d) replace(aggregate(m) as m))) from selector_v;
+----
+70
+
+# V39. Aliases belong outside the complete parenthesized projection.
+query I rowsort
+select (t['y']) from selector_v t;
+----
+1
+1
+2
+
+query III
+select ((t).m),(struct_extract(t,'m')),(m) from selector_v t;
+----
+70	70	70
+
+query T rowsort
+select (t) from selector_v t;
+----
+{'y': 1, 'd': 1, 'm': 10, 'n': 1}
+{'y': 1, 'd': 2, 'm': 20, 'n': 1}
+{'y': 2, 'd': 1, 'm': 40, 'n': 1}
+
+# V40. Rewriting a leaf retains the original enclosing expression's name.
+query I rowsort
+select "(t['y'] + 1)" from (select t['y']+1 from selector_v t);
+----
+2
+2
+3
+
+query III
+select "(m + 1)","(t['m'] + 1)","((t).m + 1)"
+from (select m+1,t['m']+1,(t).m+1 from selector_v t);
+----
+71	71	71
+
+# V41. struct_pack derives labels from the original columns.
+query T
+select struct_pack(m,n) from selector_v;
+----
+{'m': 70, 'n': 3}
+
+query T rowsort
+select struct_pack(t.y,t.m) from selector_v t;
+----
+{'y': 1, 'm': 30}
+{'y': 2, 'm': 40}
+
+query IT
+select m as k,struct_pack((k),(n)) from selector_v;
+----
+70	{'k': 70, 'n': 3}
+
+# V42. Nested operators supply balanced grouping expressions.
+query II rowsort
+select (y+1)+1,m from selector_v;
+----
+3	30
+4	40
+
+query II rowsort
+select y+(1+1),m from selector_v group by all;
+----
+3	30
+4	40
+
+query II rowsort
+select columns(* exclude(y,d) replace(y+1 as m))+1 from selector_v;
+----
+3	3
+4	2

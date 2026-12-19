@@ -1,0 +1,165 @@
+# name: test/sql/native_repair_inheritance.test
+# description: Projected and newly declared measures share the same visible input.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE inherit_t(y INTEGER, d INTEGER, x INTEGER);
+
+statement ok
+INSERT INTO inherit_t VALUES (1,1,10),(1,2,20),(2,1,40);
+
+statement ok
+CREATE VIEW inherit_v AS
+SELECT y,d,SUM(x) AS MEASURE m,m AT (SET y=CURRENT y-1) AS MEASURE p FROM inherit_t;
+
+# R07. A passed-through measure is restricted by the same filter as its sibling.
+query III rowsort
+WITH a AS (SELECT y,m,m*2 AS MEASURE mm FROM inherit_v WHERE d=1)
+SELECT y,AGGREGATE(m),AGGREGATE(mm) FROM a;
+----
+1	10	20
+2	40	80
+
+query III rowsort
+WITH a AS (SELECT y,m AS total,m*2 AS MEASURE mm FROM inherit_v WHERE d=1)
+SELECT y,total,mm FROM a;
+----
+1	10	20
+2	40	80
+
+# R08. Local leaves use exposed values even alongside a fact-based formula.
+statement ok
+CREATE VIEW inherit_s AS SELECT y,d*10 AS d,SUM(x) AS MEASURE m FROM inherit_t;
+
+query IIII rowsort
+WITH a AS (SELECT y,SUM(d) AS MEASURE sd,m*2 AS MEASURE mm,sd+m AS MEASURE combined FROM inherit_s)
+SELECT y,AGGREGATE(sd),AGGREGATE(mm),AGGREGATE(combined) FROM a;
+----
+1	30	60	60
+2	10	80	50
+
+statement ok
+CREATE VIEW inherit_grouped AS SELECT y,SUM(x) AS MEASURE m FROM inherit_t GROUP BY y;
+
+query III rowsort
+WITH a AS (SELECT y,COUNT(*) AS MEASURE n,m*2 AS MEASURE mm FROM inherit_grouped)
+SELECT y,AGGREGATE(n),AGGREGATE(mm) FROM a;
+----
+1	1	60
+2	1	80
+
+# The next window still sees two grouped rows, including both y=1 facts.
+query III
+WITH a AS (SELECT y,COUNT(*) AS MEASURE n,m*2 AS MEASURE mm FROM inherit_grouped)
+SELECT y,AGGREGATE(n) OVER (ORDER BY y),AGGREGATE(mm) OVER (ORDER BY y) FROM a ORDER BY y;
+----
+1	1	60
+2	2	140
+
+statement ok
+CREATE VIEW inherit_mixed AS
+SELECT y,m,MEDIAN(d) AS MEASURE med,m*2 AS MEASURE mm FROM inherit_v GROUP BY y;
+
+query IIRI rowsort
+SELECT y,m,med,mm FROM inherit_mixed;
+----
+1	30	1.5	60
+2	40	1	80
+
+statement ok
+CREATE VIEW inherit_rollup AS SELECT y,SUM(x) AS MEASURE m FROM inherit_t GROUP BY ROLLUP(y);
+
+query I
+WITH a AS (SELECT y,m*2 AS MEASURE mm FROM inherit_rollup)
+SELECT AGGREGATE(mm) FROM a;
+----
+140
+
+statement error
+CREATE VIEW inherit_ambiguous AS SELECT y,COUNT(*) AS MEASURE n,m*2 AS MEASURE mm FROM inherit_rollup;
+----
+Cannot mix local aggregates and inherited measures over overlapping grouping sets
+
+# R13. The input qualifier must bind before expanding an inherited formula.
+statement error
+CREATE VIEW inherit_invalid AS SELECT y,missing.m*2 AS MEASURE mm FROM inherit_v;
+----
+Invalid inherited measure reference
+
+statement ok
+CREATE VIEW inherit_struct AS SELECT y,struct_pack(m:=d) AS detail,SUM(x) AS MEASURE m FROM inherit_t;
+
+statement error
+CREATE VIEW inherit_field AS SELECT y,detail.m*2 AS MEASURE mm FROM inherit_struct;
+----
+Invalid inherited measure reference
+
+statement error
+CREATE VIEW inherit_schema AS SELECT y,missing.inherit_v.m*2 AS MEASURE mm FROM inherit_v;
+----
+Invalid inherited measure reference
+
+query II rowsort
+WITH a AS (SELECT y,s.m*2 AS MEASURE mm FROM inherit_v s)
+SELECT y,AGGREGATE(mm) FROM a;
+----
+1	60
+2	80
+
+statement ok
+CREATE VIEW inherit_pq AS SELECT y,m FROM inherit_v WHERE d=1;
+
+query II rowsort
+SELECT a,AGGREGATE(b) FROM inherit_pq AS s(a,b);
+----
+1	10
+2	40
+
+statement ok
+CREATE VIEW inherit_header(yr,total) AS SELECT y,m FROM inherit_v WHERE d=1;
+
+query II rowsort
+SELECT a,AGGREGATE(total) FROM inherit_header AS s(a);
+----
+1	10
+2	40
+
+statement ok
+CREATE VIEW inherit_star(yr,dim,total,prev,doubled) AS
+SELECT *,m*2 AS MEASURE mm FROM inherit_v WHERE d=1;
+
+query IIII rowsort
+SELECT yr,total,prev,doubled FROM inherit_star;
+----
+1	10	NULL	20
+2	40	10	80
+
+# R14. Apply the outer context first, just as at the call site.
+query II rowsort
+WITH a AS (SELECT y,p AT (SET y=CURRENT y+1) AS MEASURE q FROM inherit_v)
+SELECT y,AGGREGATE(q) FROM a;
+----
+1	30
+2	40
+
+query III rowsort
+WITH a AS (SELECT y AS z,p,p AT (SET y=CURRENT y+1) AS MEASURE q FROM inherit_v)
+SELECT z,AGGREGATE(p),AGGREGATE(q) FROM a;
+----
+1	NULL	30
+2	30	40
+
+statement ok
+CREATE VIEW inherit_pair AS
+SELECT y,SUM(x) AS MEASURE m,m+m AT (SET y=CURRENT y-1) AS MEASURE pair FROM inherit_t;
+
+query II rowsort
+WITH a AS (SELECT y,pair AT (SET y=2) AS MEASURE q FROM inherit_pair)
+SELECT y,AGGREGATE(q) FROM a;
+----
+1	70
+2	70

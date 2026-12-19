@@ -1,0 +1,189 @@
+# name: test/sql/native_fourth_formulas.test
+# description: Bind inherited projections and preserve lexical scope in sibling formulas
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table ff_t as select * from (values (1,10,'n'),(1,20,'s'),(2,40,'n')) t(y,x,r);
+
+statement ok
+create view ff_h as select y,sum(x) as measure m from ff_t;
+
+# F64. UNION payloads cannot carry inherited measure identities.
+statement error
+create view ff_union as
+select y,m,count(*) as measure n from ff_h where y=1 union all
+select y,m,count(*) as measure n from ff_h where y=2;
+----
+Measure UNION branches cannot project or filter on inherited measures
+
+statement error
+create view ff_union_expr as
+select y,m+1 as b,count(*) as measure n from ff_h where y=1 union all
+select y,m+1 as b,count(*) as measure n from ff_h where y=2;
+----
+Measure UNION branches cannot project or filter on inherited measures
+
+statement error
+create view ff_union_pred as
+select y,count(*) as measure n from ff_h where m>0 union all
+select y,count(*) as measure n from ff_h where m>0;
+----
+Measure UNION branches cannot project or filter on inherited measures
+
+statement error
+create view ff_union_row as
+select y,h as a,count(*) as measure n from ff_h h where y=1 union all
+select y,h as a,count(*) as measure n from ff_h h where y=2;
+----
+A row containing measures cannot be used as a declaration input
+
+statement error
+create view ff_union_field as
+select y,h['m'] as a,count(*) as measure n from ff_h h where y=1 union all
+select y,h['m'] as a,count(*) as measure n from ff_h h where y=2;
+----
+Measure UNION branches cannot project or filter on inherited measures
+
+statement ok
+create view ff_union_rows as
+select h['y'] as y,count(*) as measure n from ff_h h where y=1 union all
+select h['y'] as y,count(*) as measure n from ff_h h where y=2;
+
+query II rowsort
+select y,aggregate(n) from ff_union_rows group by y;
+----
+1	2
+2	1
+
+# F65. The executable and retained projections apply the same predicates.
+query III
+with w as (select y,m,m+1 as measure b from ff_h where m>35)
+select y,m,b from w;
+----
+2	40	41
+
+statement ok
+create view ff_where as select y,m,m+1 as measure b from ff_h where m>35;
+
+query III
+select y,m,b from ff_where;
+----
+2	40	41
+
+query III
+with w as (select y,m,m+1 as measure b from ff_h order by m desc limit 1)
+select y,m,b from w;
+----
+2	40	41
+
+statement ok
+create view ff_order as select y,m,m+1 as measure b from ff_h order by m desc limit 1;
+
+query III
+select y,m,b from ff_order;
+----
+2	40	41
+
+query III rowsort
+with w as (select y,m+1 as plain,m+1 as measure b from ff_h)
+select y,plain,b from w;
+----
+1	31	31
+2	41	41
+
+statement ok
+create view ff_plain as select y,m+1 as plain,m+1 as measure b from ff_h;
+
+query III rowsort
+select y,plain,b from ff_plain;
+----
+1	31	31
+2	41	41
+
+statement ok
+create view ff_local as select y,m+1 as plain,count(*) as measure n from ff_h where m>35;
+
+query III
+select y,plain,n from ff_local;
+----
+2	41	1
+
+# F66. An earlier alias can introduce a column shadowed by a lambda.
+statement ok
+create view ff_lambda as
+select x as a,list_transform([1],lambda x:a+x)[1] as d,sum(x) as measure m,
+       aggregate(m) filter(where d>10) as measure b from ff_t;
+
+query II
+select aggregate(b),aggregate(m) filter(where d>10) from ff_lambda;
+----
+70	70
+
+statement ok
+create view ff_arms as
+select x as a,list_transform([1],lambda x:a+x)[1] as d,sum(x) as measure m from ff_t where y=1
+union all
+select x as a,list_transform([1],lambda x:a+x)[1] as d,sum(x) as measure m from ff_t where y=2;
+
+query II rowsort
+select a,d from ff_arms;
+----
+10	11
+20	21
+40	41
+
+# F67. A nested decoration captures the entire struct field path.
+statement ok
+create table ff_f as select 10 x,struct_pack(x:=-10) obj;
+
+statement ok
+create view ff_struct as
+select obj.x as neg,sum(x) as measure m,
+       aggregate(m) filter(where exists(select 1 from (values(1)) z(k) where neg<0)) as measure b,
+       aggregate(m) filter(where list_bool_and(list_transform([0],lambda a:neg<a))) as measure c
+from ff_f;
+
+query III
+select aggregate(b),aggregate(c),aggregate(m) filter(where neg<0) from ff_struct;
+----
+10	10	10
+
+statement ok
+create view ff_join as
+select y,d.x as dx,sum(t.x) as measure m,
+       aggregate(m) filter(where list_bool_and(list_transform([0],lambda a:dx<a))) as measure b,
+       aggregate(m) filter(where exists(select 1 from (values(1)) d(x) where dx<0)) as measure c
+from ff_t t cross join (values(-5)) d(x);
+
+query IIII rowsort
+select y,aggregate(b),aggregate(c),aggregate(m) filter(where dx<0) from ff_join group by y;
+----
+1	30	30	30
+2	40	40	40
+
+# F68. Resolve captured compound calls as a unit, retaining FILTER and AT.
+statement ok
+create view ff_captured as
+select y,sum(x) as measure m,count(*) as measure n,
+       (select aggregate(m-n) filter(where r='n')) as measure north,
+       (select aggregate(m-n)) as measure diff,
+       (select (m-n) at(all)) as measure total
+from ff_t;
+
+query IIII rowsort
+select y,aggregate(north),aggregate(diff),aggregate(total) from ff_captured group by y;
+----
+1	9	28	67
+2	39	39	67
+
+statement error
+create view ff_mixed as
+select y,sum(x) as measure m,count(*) as measure n,
+       (select aggregate(m-n) from (values (1)) z(n)) as measure bad
+from ff_t;
+----
+Use separate calls for local and captured measures

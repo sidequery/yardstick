@@ -1,0 +1,102 @@
+# name: test/sql/native_repair_stars.test
+# description: Projection stars consume measure inputs in SELECT and temporary batches.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE star_facts(y INTEGER, region VARCHAR, a INTEGER);
+
+statement ok
+INSERT INTO star_facts VALUES (1, 'N', 10), (1, 'N', 20), (1, 'S', 7), (2, 'N', 50);
+
+statement ok
+CREATE VIEW star_metrics AS
+SELECT y, region, SUM(a) AS MEASURE m, COUNT(*) AS MEASURE n FROM star_facts;
+
+# R30. The output name is a dimension and both measure columns are excluded.
+query IT rowsort
+SELECT * EXCLUDE (m, n) REPLACE (m * 2 AS y) FROM star_metrics;
+----
+14	S
+160	N
+
+# R30. The projection probe must retain the original AT suffixes.
+query ITII rowsort
+SELECT * REPLACE (m AT (ALL) AS m) FROM star_metrics;
+----
+1	N	87	2
+1	S	87	1
+2	N	87	1
+
+query IT rowsort
+SELECT s.* EXCLUDE (m, n) REPLACE ((s.m + s.n) AT (ALL) AS y)
+FROM star_metrics s;
+----
+91	N
+91	S
+
+# An unevaluated star carries lineage, but REPLACE computes a new expression.
+query IT rowsort
+WITH projected AS (
+    SELECT * EXCLUDE (m, n) REPLACE (m * 2 AS y) FROM star_metrics
+)
+SELECT * FROM projected;
+----
+14	S
+160	N
+
+query ITII rowsort
+WITH projected AS (
+    SELECT * REPLACE (m AT (ALL) AS m) FROM star_metrics
+)
+SELECT * FROM projected;
+----
+1	N	87	2
+1	S	87	1
+2	N	87	1
+
+# R30. COLUMNS expands to the same bound columns as a projection star.
+query ITII rowsort
+SELECT COLUMNS(*) FROM star_metrics;
+----
+1	N	30	2
+1	S	7	1
+2	N	50	1
+
+query II rowsort
+SELECT COLUMNS('^(y|m)$') FROM star_metrics;
+----
+1	37
+2	50
+
+query II
+SELECT COLUMNS('^(y|m)$') AS "num_\1" FROM star_metrics ORDER BY num_y DESC;
+----
+2	50
+1	37
+
+query ITII rowsort
+SELECT COLUMNS(* REPLACE (m AT (ALL) AS m)) AS "value_\0" FROM star_metrics;
+----
+1	N	87	2
+1	S	87	1
+2	N	87	1
+
+statement ok
+ALTER VIEW star_metrics RENAME TO star_renamed;
+
+query ITII rowsort
+SELECT COLUMNS(*) FROM star_renamed;
+----
+1	N	30	2
+1	S	7	1
+2	N	50	1
+
+query II rowsort
+SELECT COLUMNS(* EXCLUDE (region, n))FROM star_renamed;
+----
+1	37
+2	50

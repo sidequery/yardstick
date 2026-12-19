@@ -1,0 +1,108 @@
+# name: test/sql/native_repair_grouping.test
+# description: Outer grouping dependencies and temporary measure view lifetime
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE grouping_facts AS SELECT * FROM (VALUES
+    (1,'N',10),(1,'N',20),(1,'S',7),(2,'N',50)) f(y,region,a);
+
+statement ok
+CREATE VIEW grouping_metrics AS SELECT y,region,sum(a) AS MEASURE m,count(*) AS MEASURE n FROM grouping_facts;
+
+# R32. The left side of IN belongs to this SELECT, including in modifiers.
+query II rowsort
+SELECT y,m IN (SELECT 37) FROM grouping_metrics;
+----
+1	true
+2	false
+
+query I
+SELECT y FROM grouping_metrics GROUP BY y HAVING m IN (SELECT 37);
+----
+1
+
+query I
+SELECT y FROM grouping_metrics ORDER BY m IN (SELECT 37);
+----
+2
+1
+
+query I rowsort
+SELECT y+m AS y FROM grouping_metrics;
+----
+38
+52
+
+query II rowsort
+SELECT y,m+(SELECT max(a) FROM grouping_facts t WHERE t.region=v.region)
+FROM grouping_metrics v;
+----
+1	14
+1	80
+2	100
+
+# R33. Unsupported combinations must not read a placeholder or expose an
+# internal marker. Ordinary aggregate and window inputs remain valid.
+statement error
+SELECT aggregate(m+n) FILTER (WHERE region='N') FROM grouping_metrics;
+----
+Decorated AGGREGATE requires a single measure column
+
+statement error
+SELECT aggregate(m+n) OVER (PARTITION BY y) FROM grouping_metrics;
+----
+Decorated AGGREGATE requires a single measure column
+
+statement error
+SELECT aggregate(aggregate(m)+aggregate(n)) FROM grouping_metrics;
+----
+Nested AGGREGATE
+
+statement error
+SELECT lag(m) OVER (ORDER BY y) FROM grouping_metrics;
+----
+A bare measure cannot be used
+
+statement error
+SELECT sum(m) FROM grouping_metrics;
+----
+A bare measure cannot be used
+
+statement error
+SELECT count_if(m>1) FROM grouping_metrics;
+----
+A bare measure cannot be used
+
+statement error
+SELECT any_value(m) FROM grouping_metrics;
+----
+A bare measure cannot be used
+
+query I
+SELECT sum(y) FROM grouping_metrics;
+----
+5
+
+# R13. A base qualifier belongs to the defining scope. A struct field
+# belongs to the column, even when its name matches a measure.
+statement ok
+CREATE VIEW grouped_qualified AS
+SELECT f.y,struct_pack(m:=f.a) AS detail,sum(f.a) FILTER (WHERE f.region='N') AS MEASURE m
+FROM grouping_facts f;
+
+query II rowsort
+SELECT y,aggregate(m) FROM grouped_qualified;
+----
+1	30
+2	50
+
+query III rowsort
+WITH q AS (SELECT y,sum(detail.m) AS MEASURE local_sum,m*2 AS MEASURE doubled FROM grouped_qualified)
+SELECT y,aggregate(local_sum),aggregate(doubled) FROM q;
+----
+1	37	60
+2	50	100
