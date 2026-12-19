@@ -37,6 +37,7 @@
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/planner/operator/logical_create.hpp"
 #include <atomic>
+#include <exception>
 #include <map>
 #endif
 #include "duckdb/logging/logger.hpp"
@@ -1900,20 +1901,45 @@ ParserExtensionParseResult yardstick_parse(ParserExtensionInfo *,
 
 #if YARDSTICK_GRAMMAR_EXTENSION
 static std::atomic<size_t> deferred_temporary_contexts {0};
+static bool HasPrivateMeasureReference(ClientContext &context, const string &sql);
 
-static vector<unique_ptr<SQLStatement>> DeferMeasureColumnListBatch(const string &query) {
+static vector<unique_ptr<SQLStatement>> DeferMeasureColumnListBatch(string &query) {
     if (CurrentNativeYardstickClientContext()) {
         return {};
     }
     bool requires_binding = deferred_temporary_contexts.load() != 0;
+    auto client = CurrentNativeYardstickParserOptions()->context;
+    bool explicit_transaction = client && !client->transaction.IsAutoCommit();
     bool requires_structural_binding = false;
     vector<std::pair<string, idx_t>> batch_temporary_declarations;
     auto statements = SplitSqlStatements(query);
+    const bool single_statement = std::count_if(statements.begin(), statements.end(), [](const string &sql) {
+        return SkipWhitespaceAndComments(sql, 0) < sql.size();
+    }) == 1;
+    bool stripped_prefix = false;
     for (idx_t statement_index = 0; statement_index < statements.size(); statement_index++) {
         auto &sql = statements[statement_index];
         string semantic_stripped;
-        if (StartsWithSemantic(sql, semantic_stripped)) {
-            sql = std::move(semantic_stripped);
+        auto prefix = SkipWhitespaceAndComments(sql, 0);
+        if (StartsWithSemantic(sql.substr(prefix), semantic_stripped)) {
+            sql = sql.substr(0, prefix) + semantic_stripped;
+            stripped_prefix = true;
+        }
+        auto start = prefix;
+        explicit_transaction |= ConsumeKeyword(sql, start, "BEGIN") || ConsumeKeyword(sql, start, "START");
+        bool create_view = StartsWithCreateViewStatement(sql);
+        bool drop_view = StartsWithDropViewStatement(sql);
+        // An autocommit writer can lose a native DDL conflict too. Keep its
+        // speculative metadata private until DuckDB accepts the statement.
+        if (client && single_statement && (drop_view || (create_view && !IsTemporaryCreateViewStatement(sql)))) {
+            requires_binding = true;
+        }
+        // Explicit transactions must read their own private catalog, even
+        // when the query would normally be lowered entirely by the parser.
+        if (explicit_transaction && (create_view || drop_view || yardstick_has_aggregate(sql.c_str()) ||
+                                     (client && HasPrivateMeasureReference(*client, sql)))) {
+            requires_binding = true;
+            requires_structural_binding = true;
         }
         bool measure_pivot = RequiresNativeMeasurePivotBinding(sql);
         requires_binding |= measure_pivot;
@@ -1951,7 +1977,7 @@ static vector<unique_ptr<SQLStatement>> DeferMeasureColumnListBatch(const string
                 yardstick_free_query_scopes(scopes);
             }
         }
-        if (!StartsWithCreateViewStatement(sql)) {
+        if (!create_view) {
             continue;
         }
         if (auto *native = FindNativeYardstickMeasures(sql.c_str())) {
@@ -1967,6 +1993,11 @@ static vector<unique_ptr<SQLStatement>> DeferMeasureColumnListBatch(const string
     // Simple TEMP declarations retain the statement-batch lifecycle, including
     // unused-view validation and restoring shadowed metadata after lowering.
     if (!requires_binding || (!batch_temporary_declarations.empty() && !requires_structural_binding)) {
+        // The native grammar parses the whole batch before legacy lowering.
+        // SEMANTIC is a per-statement compatibility prefix outside that grammar.
+        if (stripped_prefix) {
+            query = StringUtil::Join(statements, ";", [](const string &statement) { return statement; });
+        }
         return {};
     }
     shared_ptr<YardstickTemporaryBatch> temporary_batch;
@@ -2299,8 +2330,10 @@ public:
     struct TemporaryCatalogCleanup {
         TemporaryCatalogSnapshots snapshots;
         bool applied = false;
+        bool local;
 
-        explicit TemporaryCatalogCleanup(TemporaryCatalogSnapshots snapshots_p) : snapshots(std::move(snapshots_p)) {}
+        TemporaryCatalogCleanup(TemporaryCatalogSnapshots snapshots_p, bool local_p)
+            : snapshots(std::move(snapshots_p)), local(local_p) {}
         // The snapshots own view definitions and cannot be copied. Declaring
         // the moves removes the implicit copies, which std::vector otherwise
         // selects on growth where std::map's move constructor is not noexcept.
@@ -2314,17 +2347,19 @@ public:
     std::unique_ptr<TemporaryViews> batch_original_temporary;
     TemporaryCatalogSnapshots batch_original_catalog;
     vector<TemporaryCatalogCleanup> catalog_cleanups;
+    bool batch_local = false;
     bool completes_temporary_batch = false;
     bool counted = false;
-    std::vector<MeasureViewSnapshot> pending;
-    std::vector<MeasureViewSnapshot> transaction_snapshots;
+    struct DiscardCatalog {
+        void operator()(void *catalog) const { yardstick_finish_catalog_binding(catalog, false); }
+    };
+    std::unique_ptr<void, DiscardCatalog> pending_catalog;
+    std::unique_ptr<void, DiscardCatalog> transaction_catalog;
 
     ~DeferredMeasureCatalogState() override {
         if (counted) {
             deferred_temporary_contexts.fetch_sub(1);
         }
-        FreeMeasureViewSnapshots(pending);
-        FreeMeasureViewSnapshots(transaction_snapshots);
     }
     void BeginTemporaryChange() {
         if (!pending_temporary) {
@@ -2354,6 +2389,7 @@ public:
         if (temporary_batch.get() != data.temporary_batch.get()) {
             RestoreTemporaryBatch();
             temporary_batch = data.temporary_batch;
+            batch_local = true;
             batch_original_temporary = std::make_unique<TemporaryViews>(temporary_views);
             for (auto &name : temporary_batch->view_names) {
                 EntryLookupInfo lookup(CatalogType::VIEW_ENTRY, QualifiedName(TEMP_CATALOG, DEFAULT_SCHEMA, Identifier(name)));
@@ -2382,7 +2418,7 @@ public:
                 temporary_views[name] = previous->second;
             }
         }
-        catalog_cleanups.emplace_back(std::move(batch_original_catalog));
+        catalog_cleanups.emplace_back(std::move(batch_original_catalog), batch_local);
         batch_original_catalog.clear();
         temporary_batch.reset();
         batch_original_temporary.reset();
@@ -2418,19 +2454,14 @@ public:
             cleanup.applied = true;
         }
     }
-    void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
+    void QueryEnd(ClientContext &, optional_ptr<ErrorData> error) override {
         if (error && error->HasError()) {
-            RestoreMeasureViewSnapshots(pending);
+            pending_catalog.reset();
             if (pending_temporary) {
                 temporary_views = *pending_temporary;
             }
-        } else if (context.transaction.HasActiveTransaction()) {
-            for (auto &snapshot : pending) {
-                transaction_snapshots.push_back(std::move(snapshot));
-            }
-            pending.clear();
-        } else {
-            FreeMeasureViewSnapshots(pending);
+        } else if (pending_catalog) {
+            transaction_catalog = std::move(pending_catalog);
         }
         if ((error && error->HasError()) || completes_temporary_batch) {
             RestoreTemporaryBatch();
@@ -2439,31 +2470,82 @@ public:
         RefreshTemporaryRouting();
     }
     void TransactionCommit(MetaTransaction &, ClientContext &) override {
-        FreeMeasureViewSnapshots(pending);
-        FreeMeasureViewSnapshots(transaction_snapshots);
+        // Autocommit can call TransactionCommit before QueryEnd.
+        auto &latest = pending_catalog ? pending_catalog : transaction_catalog;
+        yardstick_finish_catalog_binding(latest.release(), true);
+        transaction_catalog.reset();
+        batch_local = false;
         pending_temporary.reset();
         transaction_temporary.reset();
         for (auto cleanup = catalog_cleanups.begin(); cleanup != catalog_cleanups.end();) {
             if (cleanup->applied) {
                 cleanup = catalog_cleanups.erase(cleanup);
             } else {
+                cleanup->local = false;
                 ++cleanup;
             }
         }
         RefreshTemporaryRouting();
     }
     void TransactionRollback(MetaTransaction &, ClientContext &) override {
-        RestoreMeasureViewSnapshots(pending);
-        RestoreMeasureViewSnapshots(transaction_snapshots);
+        pending_catalog.reset();
+        transaction_catalog.reset();
+        RestoreTemporaryBatch();
         if (transaction_temporary) {
             temporary_views = *transaction_temporary;
         }
-        RestoreTemporaryBatch();
-        for (auto &cleanup : catalog_cleanups) cleanup.applied = false;
+        // DuckDB already undid batch DDL from this transaction. Replaying
+        // its snapshots could resurrect a view created and then rolled back.
+        for (auto cleanup = catalog_cleanups.begin(); cleanup != catalog_cleanups.end();) {
+            if (cleanup->local) {
+                cleanup = catalog_cleanups.erase(cleanup);
+            } else {
+                cleanup->applied = false;
+                ++cleanup;
+            }
+        }
         pending_temporary.reset();
         transaction_temporary.reset();
         RefreshTemporaryRouting();
     }
+};
+
+// Implicit references to a newly created measure cannot be recognized
+// against the committed catalog during parser dispatch.
+static bool HasPrivateMeasureReference(ClientContext &context, const string &sql) {
+    auto state = context.registered_state->Get<DeferredMeasureCatalogState>("yardstick_deferred_catalog");
+    if (!state || !state->transaction_catalog) return false;
+    yardstick_begin_catalog_binding(state->transaction_catalog.get());
+    auto found = yardstick_has_aggregate(sql.c_str());
+    yardstick_pop_measure_view_namespace();
+    return found;
+}
+
+// Keep speculative definitions off the global map. Only the lexical binding
+// uses thread-local storage. The connection owns the snapshot between calls.
+class DeferredCatalogBinding {
+public:
+    DeferredCatalogBinding(ClientContext &context, DeferredMeasureCatalogState &state)
+        : state(state), active(!YardstickDefinitionStoreConfigured(context)) {
+        if (active) {
+            auto &previous = state.pending_catalog ? state.pending_catalog : state.transaction_catalog;
+            yardstick_begin_catalog_binding(previous.get());
+        }
+    }
+    ~DeferredCatalogBinding() {
+        if (!active) return;
+        if (std::uncaught_exceptions() > exceptions) {
+            yardstick_pop_measure_view_namespace();
+        } else {
+            state.pending_catalog.reset(yardstick_end_catalog_binding());
+        }
+    }
+    DeferredCatalogBinding(const DeferredCatalogBinding &) = delete;
+    DeferredCatalogBinding &operator=(const DeferredCatalogBinding &) = delete;
+private:
+    DeferredMeasureCatalogState &state;
+    bool active;
+    int exceptions = std::uncaught_exceptions();
 };
 
 // Temporary entries belong to the originating session. A thread-local overlay
@@ -2505,6 +2587,7 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
     NativeYardstickParseScope parse_scope(nullptr, data.options);
     auto state = context.registered_state->GetOrCreate<DeferredMeasureCatalogState>("yardstick_deferred_catalog");
     state->EnterTemporaryBatch(context, data);
+    DeferredCatalogBinding catalog(context, *state);
     DeferredTemporaryMeasureScope temporary_scope(*state);
     string sql = data.sql;
     string semantic_stripped;
@@ -2558,7 +2641,6 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
                 temporary_scope.Save(native->view_name);
             } else {
                 temporary_scope.Restore(native->view_name);
-                state->pending.push_back(SnapshotMeasureView(native->view_name));
             }
             auto lowered = yardstick_process_create_view(sql.c_str());
             string error = lowered.error ? lowered.error : "";
@@ -2584,7 +2666,6 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
                         yardstick_snapshot_measure_view(native->view_name), yardstick_free_measure_view_snapshot);
                 } else {
                     temporary_scope.Restore(native->view_name);
-                    state->pending.push_back(SnapshotMeasureView(native->view_name));
                     yardstick_restore_measure_view_snapshot(native->view_name, yardstick_empty_measure_view_snapshot());
                 }
             }
@@ -2597,7 +2678,6 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
                     temporary_scope.Restore(drop.view_name);
                 } else {
                     temporary_scope.Restore(drop.view_name);
-                    state->pending.push_back(SnapshotMeasureView(drop.view_name));
                     yardstick_drop_measure_view_from_sql(sql.c_str());
                 }
             }
@@ -2627,7 +2707,6 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
         auto binder = Binder::CreateBinder(context, &parent);
         return binder->Bind(*parser.statements[0]);
     } catch (...) {
-        RestoreMeasureViewSnapshots(state->pending);
         if (state->pending_temporary) {
             state->temporary_views = *state->pending_temporary;
             state->pending_temporary.reset();
@@ -2649,6 +2728,7 @@ static unique_ptr<TableRef> DeferredMeasureSelectBindReplace(ClientContext &cont
     NativeYardstickBindScope bind_scope(context);
     NativeYardstickParseScope parse_scope(info.parser_info.get(), YardstickContextParserOptions(context));
     auto state = context.registered_state->GetOrCreate<DeferredMeasureCatalogState>("yardstick_deferred_catalog");
+    DeferredCatalogBinding catalog(context, *state);
     DeferredTemporaryMeasureScope temporary_scope(*state);
     string sql = input.inputs[0].GetValue<string>();
     SelectDeferredMeasureNamespace(sql, *state, temporary_scope);

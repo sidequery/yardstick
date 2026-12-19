@@ -57,6 +57,12 @@ pub struct MeasureView {
 static MEASURE_VIEWS: Lazy<Mutex<HashMap<String, MeasureView>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
+#[derive(Clone, Default)]
+pub(crate) struct MeasureNamespace {
+    views: HashMap<String, MeasureView>,
+    changed: HashSet<String>,
+}
+
 #[derive(Clone)]
 enum MeasureOverlayEntry {
     Temporary(Option<MeasureView>),
@@ -66,18 +72,48 @@ enum MeasureOverlayEntry {
 thread_local! {
     // Configured definition stores hydrate only the current binding. Never
     // publish these entries to the legacy, process-global namespace.
-    static MEASURE_VIEW_NAMESPACES: RefCell<Vec<HashMap<String, MeasureView>>> =
+    static MEASURE_VIEW_NAMESPACES: RefCell<Vec<MeasureNamespace>> =
         const { RefCell::new(Vec::new()) };
     static MEASURE_VIEW_OVERLAYS: RefCell<Vec<HashMap<String, MeasureOverlayEntry>>> =
         const { RefCell::new(Vec::new()) };
 }
 
 pub fn push_measure_view_namespace() {
-    MEASURE_VIEW_NAMESPACES.with(|namespaces| namespaces.borrow_mut().push(HashMap::new()));
+    MEASURE_VIEW_NAMESPACES.with(|namespaces| namespaces.borrow_mut().push(MeasureNamespace::default()));
 }
 
 pub fn pop_measure_view_namespace() {
     MEASURE_VIEW_NAMESPACES.with(|namespaces| { namespaces.borrow_mut().pop(); });
+}
+
+// The session owns the last successful statement's state. Work on a private
+// copy so a failed binder can discard all changes without undoing other writers.
+pub(crate) fn begin_catalog_binding(previous: Option<&MeasureNamespace>) {
+    let working = previous.cloned().unwrap_or_else(|| MeasureNamespace {
+        views: MEASURE_VIEWS.lock().unwrap().clone(),
+        changed: HashSet::new(),
+    });
+    MEASURE_VIEW_NAMESPACES.with(|stack| stack.borrow_mut().push(working));
+}
+
+pub(crate) fn end_catalog_binding() -> MeasureNamespace {
+    MEASURE_VIEW_NAMESPACES.with(|stack| stack.borrow_mut().pop().expect("active catalog binding"))
+}
+
+pub(crate) fn commit_catalog_binding(namespace: MeasureNamespace) {
+    if namespace.changed.is_empty() {
+        return;
+    }
+    // Publish the entire write set together, preserving unrelated commits.
+    let mut committed = MEASURE_VIEWS.lock().unwrap();
+    for name in &namespace.changed {
+        remove_measure_view_case_insensitive(&mut committed, name);
+    }
+    for (name, view) in namespace.views {
+        if namespace.changed.contains(&name.to_ascii_lowercase()) {
+            committed.insert(name, view);
+        }
+    }
 }
 
 pub fn rename_measure_view(old_name: &str, new_name: &str) {
@@ -115,7 +151,7 @@ pub fn bypass_measure_view_overlay(name: &str) {
 // Return owned data: callers may invoke parser callbacks, including nested
 // lookups, without holding either the global mutex or a thread-local borrow.
 fn measure_views_snapshot() -> HashMap<String, MeasureView> {
-    let permanent = MEASURE_VIEW_NAMESPACES.with(|namespaces| namespaces.borrow().last().cloned())
+    let permanent = MEASURE_VIEW_NAMESPACES.with(|namespaces| namespaces.borrow().last().map(|ns| ns.views.clone()))
         .unwrap_or_else(|| MEASURE_VIEWS.lock().unwrap().clone());
     if MEASURE_VIEW_OVERLAYS.with(|overlays| overlays.borrow().iter().all(HashMap::is_empty)) {
         return permanent;
@@ -154,7 +190,9 @@ fn write_measure_view(name: &str, view: Option<MeasureView>) {
     if !scoped {
         let namespaced = MEASURE_VIEW_NAMESPACES.with(|namespaces| {
             let mut namespaces = namespaces.borrow_mut();
-            let Some(views) = namespaces.last_mut() else { return false; };
+            let Some(namespace) = namespaces.last_mut() else { return false; };
+            namespace.changed.insert(name.to_ascii_lowercase());
+            let views = &mut namespace.views;
             remove_measure_view_case_insensitive(views, name);
             if let Some(view) = view.clone() {
                 views.insert(view.view_name.clone(), view);

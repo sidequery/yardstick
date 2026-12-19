@@ -24,6 +24,12 @@ void yardstick_push_measure_view_namespace(void);
 void yardstick_pop_measure_view_namespace(void);
 void yardstick_rename_measure_view(const char* old_name, const char* new_name);
 
+/* Private in-memory catalog. Begin borrows a previous snapshot or NULL.
+ * End pops and returns an owned snapshot. Finish consumes it exactly once. */
+void yardstick_begin_catalog_binding(const void* previous);
+void* yardstick_end_catalog_binding(void);
+void yardstick_finish_catalog_binding(void* snapshot, bool commit);
+
 /* =============================================================================
  * AT Modifier Types (matches ContextModifier enum in Rust)
  * ============================================================================= */

@@ -170,8 +170,10 @@ data is never copied or materialized.
 
 Definition writes update and verify that guard in the same transaction before
 changing a view. Competing writers can receive a transaction conflict and should
-retry in a fresh transaction. This works without requiring UNIQUE constraints
-from the attachment. Direct external edits to the table bypass this protection.
+retry in a fresh transaction. The attachment must provide atomic transactions,
+read its own writes, and prevent two transactions that update the same guard
+version from both committing. No UNIQUE constraint is required. Direct external
+edits to the table bypass this protection.
 
 An existing definitions table without a guard remains readable. Before writing,
 initialize its guard once with exclusive writer access:
@@ -311,6 +313,9 @@ make test     # builds release and runs tests
 Use `make release` explicitly: plain `make` only builds the Rust library. To build another supported target, check out that ref in the `duckdb` submodule and use a fresh build directory.
 
 The extension will be at `build/release/extension/yardstick/yardstick.duckdb_extension`
+
+The [TLA+ models](formal/README.md) check catalog transactions, temporary view
+cleanup, prepared statement resolution, and modifier composition with TLC.
 
 ## Limitations
 

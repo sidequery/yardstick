@@ -1,0 +1,168 @@
+# name: test/sql/native_catalog_isolation.test
+# description: Transaction isolation for deferred measure definitions and TEMP batch cleanup.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE isolation_data(i INTEGER);
+
+statement ok
+INSERT INTO isolation_data VALUES (7);
+
+statement ok
+CREATE VIEW isolation_v(i, total) AS SELECT *, SUM(i) AS MEASURE m FROM isolation_data;
+
+# An uncommitted replacement is private, even after the statement has finished.
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE VIEW isolation_v(i, total) AS SELECT *, SUM(i * 2) AS MEASURE m FROM isolation_data;
+
+query I
+SELECT AGGREGATE(total) FROM isolation_v;
+----
+14
+
+query I reader
+SELECT AGGREGATE(total) FROM isolation_v;
+----
+7
+
+# A failed autocommit writer must not publish its speculative metadata.
+statement error reader
+CREATE OR REPLACE VIEW isolation_v AS SELECT i, SUM(i * 9) AS MEASURE total FROM isolation_data;
+----
+<REGEX>:.*[Cc]onflict.*
+
+query I reader
+SELECT AGGREGATE(total) FROM isolation_v;
+----
+7
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT AGGREGATE(total) FROM isolation_v;
+----
+7
+
+# A reader holding a snapshot must keep seeing it across another commit.
+statement ok reader
+BEGIN;
+
+query I reader
+SELECT AGGREGATE(total) FROM isolation_v;
+----
+7
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE VIEW isolation_v AS SELECT i, SUM(i * 3) AS MEASURE total FROM isolation_data;
+
+statement ok
+COMMIT;
+
+query I reader
+SELECT AGGREGATE(total) FROM isolation_v;
+----
+7
+
+statement ok reader
+COMMIT;
+
+query I reader
+SELECT AGGREGATE(total) FROM isolation_v;
+----
+21
+
+# Publishing a different key must preserve a concurrent replacement.
+statement ok
+BEGIN;
+
+statement ok
+CREATE VIEW isolation_w(i, other_total) AS SELECT *, SUM(i * 4) AS MEASURE m FROM isolation_data;
+
+query I
+SELECT other_total FROM isolation_w;
+----
+28
+
+statement ok reader
+CREATE OR REPLACE VIEW isolation_v(i, total) AS SELECT *, SUM(i * 5) AS MEASURE m FROM isolation_data;
+
+statement ok
+COMMIT;
+
+query I
+SELECT AGGREGATE(total) FROM isolation_v;
+----
+35
+
+query I reader
+SELECT AGGREGATE(other_total) FROM isolation_w;
+----
+28
+
+# Binding a bad replacement cannot remove the last committed definition.
+statement error
+CREATE OR REPLACE VIEW isolation_w AS SELECT no_such_column, SUM(i) AS MEASURE other_total FROM isolation_data;
+----
+no_such_column
+
+query I reader
+SELECT AGGREGATE(other_total) FROM isolation_w;
+----
+28
+
+# A batch shadowing a session view created inside this transaction must
+# not recreate it in the next transaction's QueryBegin after rollback.
+statement ok
+BEGIN;
+
+statement ok
+CREATE TEMP VIEW isolation_v(i, total) AS SELECT *, SUM(i * 6) AS MEASURE m FROM isolation_data;
+
+statement ok
+CREATE OR REPLACE TEMP VIEW isolation_v AS SELECT i, SUM(i) AS MEASURE m FROM isolation_data;
+CREATE TEMP TABLE isolation_result AS SELECT AGGREGATE(m) FILTER (WHERE true) FROM isolation_v;
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM duckdb_views() WHERE temporary AND view_name = 'isolation_v';
+----
+0
+
+query I
+SELECT AGGREGATE(total) FROM isolation_v;
+----
+35
+
+# The same cleanup rule applies when the replacement fails during binding.
+statement ok
+BEGIN;
+
+statement ok
+CREATE TEMP VIEW isolation_v(i, total) AS SELECT *, SUM(i * 6) AS MEASURE m FROM isolation_data;
+
+statement error
+CREATE OR REPLACE TEMP VIEW isolation_v AS SELECT missing_key, SUM(i) AS MEASURE m FROM isolation_data;
+CREATE TEMP TABLE isolation_failed AS SELECT AGGREGATE(m) FILTER (WHERE true) FROM isolation_v;
+----
+missing_key
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM duckdb_views() WHERE temporary AND view_name = 'isolation_v';
+----
+0

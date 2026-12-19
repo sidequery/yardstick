@@ -19,7 +19,7 @@ use crate::sql::{
 };
 use crate::sql::measures::{
     bypass_measure_view_overlay, pop_measure_view_overlay, push_measure_view_overlay,
-    set_measure_view_overlay,
+    set_measure_view_overlay, MeasureNamespace,
 };
 
 /// Result from processing CREATE VIEW with AS MEASURE
@@ -210,6 +210,29 @@ pub extern "C" fn yardstick_push_measure_view_namespace() {
 #[no_mangle]
 pub extern "C" fn yardstick_pop_measure_view_namespace() {
     crate::sql::measures::pop_measure_view_namespace();
+}
+
+// The C++ session owns the opaque snapshot between binder invocations.
+// begin borrows it, end returns a new snapshot, finish consumes it once.
+#[no_mangle]
+pub extern "C" fn yardstick_begin_catalog_binding(previous: *const c_void) {
+    let previous = unsafe { previous.cast::<MeasureNamespace>().as_ref() };
+    crate::sql::measures::begin_catalog_binding(previous);
+}
+
+#[no_mangle]
+pub extern "C" fn yardstick_end_catalog_binding() -> *mut c_void {
+    Box::into_raw(Box::new(crate::sql::measures::end_catalog_binding())).cast()
+}
+
+#[no_mangle]
+pub extern "C" fn yardstick_finish_catalog_binding(snapshot: *mut c_void, commit: bool) {
+    if !snapshot.is_null() {
+        let namespace = unsafe { Box::from_raw(snapshot.cast::<MeasureNamespace>()) };
+        if commit {
+            crate::sql::measures::commit_catalog_binding(*namespace);
+        }
+    }
 }
 
 #[no_mangle]
