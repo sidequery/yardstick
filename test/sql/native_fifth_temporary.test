@@ -43,6 +43,75 @@ p as (with c as (select 1 rev) select rev from c) select rev from p;
 ----
 TEMPORARY AS MEASURE views must be used
 
+# A materializing consumer can read the view in either term of a recursive CTE.
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table accepted_seed as with recursive c(n,r) as (
+    select 1,aggregate(rev) from tmp union all select n+1,r from c where n<2
+) select * from c;
+
+query II rowsort
+select * from accepted_seed;
+----
+1	70
+2	70
+
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table accepted_arm as with recursive c(n,r) as (
+    select 1,0 union all select n+1,(select aggregate(rev) from tmp) from c where n<2
+) select * from c;
+
+query II rowsort
+select * from accepted_arm;
+----
+1	0
+2	70
+
+# The working table shadows the TEMP view only in the recursive term.
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table accepted_shadow as with recursive tmp(n,r) as (
+    select 1,aggregate(rev) from tmp union all select n+1,r from tmp where n<2
+) select * from tmp;
+
+query II rowsort
+select * from accepted_shadow;
+----
+1	70
+2	70
+
+# The final UNION arm is recursive even with parentheses and multiple seeds.
+statement ok
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table accepted_multi as with recursive tmp(n,r) as ((
+    select 3,0 union all select 1,aggregate(rev) from tmp union all select n+1,r from tmp where n<2
+)) select * from tmp;
+
+query II rowsort
+select * from accepted_multi;
+----
+1	70
+2	70
+3	0
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest_self as with recursive tmp(n,rev) as (
+    select 1,0 union all select n+1,rev+1 from tmp where n<2
+) select * from tmp;
+----
+TEMPORARY AS MEASURE views must be used
+
+statement error
+create temp view tmp as select y,sum(x) as measure rev from f;
+create table dest_recursive as select aggregate(rev) as total from tmp;
+with recursive c(n,r) as (
+    select 1,aggregate(rev) from tmp union all select n+1,r from c where n<2
+) select * from c;
+----
+TEMPORARY AS MEASURE views cannot be returned directly
+
 # V17. The enclosing query sees the alias of the completed join.
 statement error
 create temp view tmp as select y,sum(x) as measure rev from f;

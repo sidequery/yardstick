@@ -52,6 +52,7 @@
 #include "duckdb/planner/bind_context.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
@@ -2049,6 +2050,7 @@ struct BatchProjection {
         QueryNode &query;
         const Scope *outer;
         const CommonTableExpressionInfo *active = nullptr;
+        const Identifier *recursive_name = nullptr;
     };
 
     BatchColumns Input(const Scope &scope, TableRef &ref) {
@@ -2064,6 +2066,7 @@ struct BatchProjection {
             CommonTableExpressionInfo *cte = nullptr;
             if (qualified.Schema().empty() && qualified.Catalog().empty()) {
                 for (; owner; owner = owner->outer) {
+                    if (owner->recursive_name && *owner->recursive_name == base.Table()) return {};
                     for (auto &entry : owner->query.cte_map.map) {
                         if (entry.second.get() == owner->active) break;
                         if (entry.first == base.Table()) {
@@ -2097,6 +2100,15 @@ struct BatchProjection {
     BatchColumns Project(QueryNode &query, const Scope *outer = nullptr, TableRef *binding = nullptr,
                          vector<JoinRef *> joins = {}) {
         Scope scope {query, outer};
+        if (query.type == QueryNodeType::RECURSIVE_CTE_NODE) {
+            auto &cte = query.Cast<RecursiveCTENode>();
+            auto output = Project(*cte.left, &scope);
+            // Only the recursive term sees the working table. Its reads
+            // cannot establish a use of a same-named TEMP view.
+            scope.recursive_name = &cte.ctename;
+            Project(*cte.right, &scope);
+            return output;
+        }
         if (query.type == QueryNodeType::SET_OPERATION_NODE) {
             BatchColumns result;
             for (auto &arm : query.Cast<SetOperationNode>().children) {

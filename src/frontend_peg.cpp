@@ -1595,6 +1595,40 @@ vector<reference<ParseResult>> QuerySyntaxChildren(ParseResult &result) {
     }
 }
 
+// DuckDB turns the last arm of a top-level UNION into the recursive
+// term. The seed (including earlier UNION arms) still sees outer names.
+ParseResult *RecursiveTerm(ListParseResult &declaration) {
+    auto &body = declaration.Child<ChoiceParseResult>(5).GetResult();
+    if (body.Name() != "CTESelectBody") return nullptr;
+    vector<ParseResult *> pending {&body};
+    while (!pending.empty()) {
+        auto &node = *pending.back();
+        pending.pop_back();
+        if (node.type == ParseResultType::LIST && node.Name() == "SelectStatementInternal") {
+            auto &chain = node.Cast<ListParseResult>().Child<ListParseResult>(1);
+            auto &rest = chain.Child<OptionalParseResult>(1);
+            if (rest.HasResult()) {
+                auto tails = rest.GetResult().Cast<RepeatParseResult>().GetChildren();
+                auto &last = tails[tails.size() - 1].get().Cast<ListParseResult>();
+                auto &op = last.Child<ListParseResult>(0);
+                if (ModifierKeyword(op.GetChild(0)) == "UNION" && !op.Child<OptionalParseResult>(2).HasResult()) {
+                    return &last.GetChild(1);
+                }
+                return nullptr;
+            }
+            // Only a parenthesized query can still supply the outer UNION.
+            auto &first = chain.Child<ListParseResult>(0);
+            if (first.Child<OptionalParseResult>(1).HasResult()) return nullptr;
+            auto &atom = first.Child<ChoiceParseResult>(0).GetResult();
+            if (atom.Name() != "SelectParens") return nullptr;
+            pending.push_back(&atom);
+            continue;
+        }
+        for (auto &child : QuerySyntaxChildren(node)) pending.push_back(&child.get());
+    }
+    return nullptr;
+}
+
 struct NativeQueryScope {
     idx_t start;
     idx_t end;
@@ -1618,10 +1652,16 @@ bool CollectNativeQueryScopes(ParseResult &root, PEGTransformer &transformer,
         bool dml_source = false;
     };
     vector<Work> pending {{&root, {}, {}, {}, 0}};
+    std::unordered_map<ParseResult *, pair<string, YardstickCteDefinition>> recursive_terms;
     while (!pending.empty()) {
         auto work = std::move(pending.back());
         pending.pop_back();
         auto &node = *work.node;
+        auto term = recursive_terms.find(&node);
+        if (term != recursive_terms.end()) {
+            work.visible_ctes.push_back(term->second.first);
+            work.cte_definitions.push_back(term->second.second);
+        }
         // A relation-form summary has an implicit SELECT * with no source
         // span. Report this syntax only to the shorthand normalization pass.
         if (shorthand && node.type == ParseResultType::LIST && node.Name() == "DescribeByName" &&
@@ -1667,8 +1707,7 @@ bool CollectNativeQueryScopes(ParseResult &root, PEGTransformer &transformer,
             work.dml_source = false;
         }
         // WITH is the first optional child of SELECT/INSERT/UPDATE/DELETE.
-        // Handle its declarations in order: a non-recursive body sees earlier
-        // CTEs, while a recursive body also sees its own name.
+        // Bodies see earlier declarations. Only a recursive term sees itself.
         idx_t first_child = 0;
         if (node.type == ParseResultType::LIST && !children.empty() &&
             children[0].get().type == ParseResultType::OPTIONAL) {
@@ -1693,18 +1732,15 @@ bool CollectNativeQueryScopes(ParseResult &root, PEGTransformer &transformer,
                 for (auto *declaration : declarations) {
                     auto &list = declaration->Cast<ListParseResult>();
                     auto name = transformer.Transform<Identifier>(list.GetChild(0)).GetIdentifierName();
-                    auto visible = work.visible_ctes;
-                    auto definitions = work.cte_definitions;
                     auto location = declaration->GetLocation();
                     YardstickCteDefinition definition {static_cast<uint32_t>(location.Start()),
                                                       static_cast<uint32_t>(location.End()), recursive};
                     if (recursive) {
-                        visible.push_back(name);
-                        definitions.push_back(definition);
+                        if (auto *arm = RecursiveTerm(list)) recursive_terms.emplace(arm, make_pair(name, definition));
                     }
                     // Visiting the declaration also finds CTE bodies nested in
                     // DML; it never infers a query from parentheses or text.
-                    pending.push_back({declaration, std::move(visible), std::move(definitions), {}, 0});
+                    pending.push_back({declaration, work.visible_ctes, work.cte_definitions, {}, 0});
                     work.visible_ctes.push_back(std::move(name));
                     work.cte_definitions.push_back(definition);
                 }
