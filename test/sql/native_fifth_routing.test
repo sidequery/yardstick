@@ -1,0 +1,238 @@
+# name: test/sql/native_fifth_routing.test
+# description: Project only consumed DML columns and evaluate relation-form exports and summaries.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table f as select * from (values (1,10),(1,20),(2,40)) t(y,x);
+
+statement ok
+create view m as select y,sum(x) as measure r from f;
+
+statement ok
+create table dest(y int,r int);
+
+# V08. Dimension-only writes preserve every source occurrence.
+statement ok
+merge into dest d using m on m.y=d.y when not matched then insert values(m.y,0);
+
+query II rowsort
+select * from dest;
+----
+1	0
+1	0
+2	0
+
+# V09. Unreferenced dimensions do not split a group. Unused measures cannot run.
+statement ok
+create sequence s;
+
+statement ok
+create view bad as select y,x as z,sum(x) as measure r,sum(nextval('s')) as measure unused from f;
+
+statement ok
+update dest set r=bad.r from bad where dest.y=bad.y;
+
+query II rowsort
+select * from dest;
+----
+1	30
+1	30
+2	40
+
+statement ok
+delete from dest using bad where dest.y=bad.y and dest.r=bad.r;
+
+query I
+select count(*) from dest;
+----
+0
+
+statement ok
+insert into dest values (1,99);
+
+statement ok
+delete from dest using bad where dest.y=bad.y;
+
+query I
+select nextval('s');
+----
+1
+
+# Local bindings must neither demand a measure nor split a group on z.
+statement ok
+insert into dest values (1,99);
+
+statement ok
+update dest set r=bad.r+(select unused+bad.z from (values (2,3)) bad(unused,z))
+from bad where dest.y=bad.y;
+
+query II
+select * from dest;
+----
+1	35
+
+# A correlated FROM can read the write source before it defines its own z.
+statement ok
+update dest set r=(select z from (select bad.r as z) t) from bad where dest.y=bad.y;
+
+query II
+select * from dest;
+----
+1	30
+
+statement ok
+update dest set r=bad.r+list_transform([1],lambda unused,z: unused+z)[1]
+from bad where dest.y=bad.y;
+
+query II
+select * from dest;
+----
+1	32
+
+statement ok
+update dest set r=bad.r from bad natural join (values (1)) t(y) where dest.y=t.y;
+
+query II
+select * from dest;
+----
+1	30
+
+statement ok
+update dest set r=struct_extract(bad,'r') from bad where dest.y=bad.y;
+
+query III
+select *,nextval('s') from dest;
+----
+1	30	2
+
+# A true whole-row reference still includes every field.
+statement ok
+update dest set r=case when m = {'y':1,'r':30} then 30 else 0 end from m where dest.y=m.y;
+
+query II
+select * from dest;
+----
+1	30
+
+statement ok
+delete from dest;
+
+statement ok
+create view throwing as select y,sum(case when x=10 then error('unused') else x end) as measure r from f;
+
+statement ok
+insert into dest values (1,99);
+
+statement ok
+delete from dest using throwing where dest.y=throwing.y;
+
+query I
+select count(*) from dest;
+----
+0
+
+# V10. The source alias replaces only its own qualification.
+statement ok
+insert into dest values (1,99);
+
+statement ok
+update dest set r=main.m.y+100 from main.m where dest.y=main.m.y;
+
+query II
+select * from dest;
+----
+1	101
+
+statement ok
+update dest set r=(select m.r) from m where dest.y=m.y;
+
+query II
+select * from dest;
+----
+1	30
+
+statement ok
+merge into dest d using main.m on d.y=main.m.y
+when matched then update set r=main.m.r
+when not matched then insert values(main.m.y,main.m.r);
+
+query II rowsort
+select * from dest;
+----
+1	30
+2	40
+
+statement ok
+delete from dest using memory.main.m where dest.y=memory.main.m.y and dest.r=memory.main.m.r;
+
+query I
+select count(*) from dest;
+----
+0
+
+# V11. Relation-form COPY TO evaluates a terminal projection in column order.
+statement ok
+copy m to '{TEST_DIR}/copy_measure.csv' (format csv,header);
+
+query II rowsort
+select * from read_csv('{TEST_DIR}/copy_measure.csv');
+----
+1	30
+2	40
+
+statement ok
+copy main.m (r,y) to '{TEST_DIR}/copy_order.csv' (format csv,header,delimiter '|');
+
+query II rowsort
+select * from read_csv('{TEST_DIR}/copy_order.csv',delim='|');
+----
+30	1
+40	2
+
+statement ok
+copy m (y) to '{TEST_DIR}/copy_dimension.csv' (format csv,header);
+
+query I rowsort
+select * from read_csv('{TEST_DIR}/copy_dimension.csv');
+----
+1
+1
+2
+
+# V12. DESCRIBE and SUMMARIZE read evaluated columns.
+statement ok
+summarize m;
+
+query TTTII
+select column_type,min,max,count,null_percentage::int from (summarize main.m) where column_name='r';
+----
+HUGEINT	30	40	2	0
+
+query T
+select column_type from (describe m) where column_name='r';
+----
+HUGEINT
+
+statement ok
+set yardstick_definition_table='memory.main.defs';
+
+statement ok
+create view sm as select y,sum(x) as measure r from f;
+
+statement ok
+copy sm (r,y) to '{TEST_DIR}/copy_stored.csv' (format csv,header);
+
+query II rowsort
+select * from read_csv('{TEST_DIR}/copy_stored.csv');
+----
+30	1
+40	2
+
+query TTTII
+select column_type,min,max,count,null_percentage::int from (summarize sm) where column_name='r';
+----
+HUGEINT	30	40	2	0

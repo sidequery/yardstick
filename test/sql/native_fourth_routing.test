@@ -1,0 +1,256 @@
+# name: test/sql/native_fourth_routing.test
+# description: Prepared catalog changes, terminal write inputs and parameter slots.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table f as select * from (values (1,10),(1,20),(2,40)) t(y,x);
+
+statement ok
+create table dest(y int,r int);
+
+# F04. The source can become the first measure view after PREPARE.
+statement ok
+create view m as select y,x as r from f;
+
+statement ok
+prepare first_read as select y,r from m where y=?;
+
+statement ok
+prepare first_write as insert into dest select y,r from m where y=abs(?);
+
+query II rowsort
+execute first_read(1);
+----
+1	10
+1	20
+
+statement ok
+create or replace view m as select y,sum(x) as measure r from f;
+
+query II
+execute first_read(1);
+----
+1	30
+
+statement ok
+execute first_write(-1);
+
+query II
+select * from dest;
+----
+1	30
+
+# An unrelated active measure must not affect preparation or invalidation.
+statement ok
+create view reg as select y,x as r from f;
+
+statement ok
+prepare reg_read as select y,r from reg where y=?;
+
+statement ok
+prepare reg_write as insert into dest select y,r from reg where y=?;
+
+statement ok
+prepare reg_no_args as select * from reg;
+
+statement ok
+create or replace view reg as select y,sum(x) as measure r from f;
+
+query II
+execute reg_read(1);
+----
+1	30
+
+query II rowsort
+execute reg_no_args;
+----
+1	30
+2	40
+
+statement ok
+execute reg_write(2);
+
+query II rowsort
+select * from dest;
+----
+1	30
+2	40
+
+statement ok
+create or replace view reg as select y,x as r from f;
+
+query II rowsort
+execute reg_read(1);
+----
+1	10
+1	20
+
+# F05. UPDATE FROM and DELETE USING are terminal consumers.
+statement ok
+delete from dest using (select y,r from m) src where src.r=dest.r and src.y=2;
+
+statement ok
+update dest set r=src.r from (select y,r from m) src where dest.y=src.y and dest.y=1;
+
+query II
+select * from dest;
+----
+1	30
+
+statement ok
+with src as (select y,r from m) update dest set r=src.r*2 from src where dest.y=src.y;
+
+query II
+select * from dest;
+----
+1	60
+
+statement ok
+prepare write_subquery as update dest set r=src.r from (select y,r from m) src
+where dest.y=src.y and dest.y=abs(?);
+
+statement ok
+execute write_subquery(-1);
+
+query II
+select * from dest;
+----
+1	30
+
+statement ok
+update dest set r=m.r*3 from m where m.y=dest.y;
+
+query II
+select * from dest;
+----
+1	90
+
+statement ok
+update dest set r=src.r from src: main /* schema */ . m where src.y=dest.y;
+
+query II
+select * from dest;
+----
+1	30
+
+statement ok
+merge into dest d using main.m src on d.y=src.y
+when matched then update set r=src.r
+when not matched then insert values(src.y,src.r);
+
+query II rowsort
+select * from dest;
+----
+1	30
+2	40
+
+statement ok
+delete from dest using m where dest.y=m.y and dest.r=m.r;
+
+query I
+select count(*) from dest;
+----
+0
+
+statement ok
+merge into dest d using m on d.y=m.y when not matched then insert values(m.y,m.r);
+
+query II rowsort
+select * from dest;
+----
+1	30
+2	40
+
+statement ok
+prepare delete_subquery as delete from dest using (select y,r from m) src
+where src.r=dest.r and src.y=abs(?);
+
+statement ok
+execute delete_subquery(-1);
+
+query II
+select * from dest;
+----
+2	40
+
+statement ok
+delete from dest;
+
+# F15. Position numbers and anonymous parameters share DuckDB's numbering.
+statement ok
+prepare bounds_insert as insert into dest select y,aggregate(r) from m where y>=$1 and y<? group by y;
+
+statement ok
+execute bounds_insert(1,2);
+
+query II
+select * from dest;
+----
+1	30
+
+statement ok
+prepare bounds_read as select aggregate(r) from m where y>=?1 and y<?;
+
+query I
+execute bounds_read(1,2);
+----
+30
+
+statement ok
+prepare bounds_nested as select (select aggregate(r) at (where y>=? /* slot */ 1 and y<?) from m);
+
+query I
+execute bounds_nested(1,2);
+----
+30
+
+statement ok
+prepare bounds_repeated as select aggregate(r) from m where y>=$2 and y>=$1 and y<$2+?;
+
+query I
+execute bounds_repeated(1,2,1);
+----
+40
+
+# F16. Constant parameter expressions never contribute grouping dimensions.
+statement ok
+prepare label_result as insert into dest select ? as slot,aggregate(r) from m;
+
+statement ok
+execute label_result(3);
+
+query II
+select * from dest where y=3;
+----
+3	70
+
+statement ok
+prepare label_read as select abs($label::int)+1 as slot,aggregate(r) from m;
+
+query II
+execute label_read(label:=-4);
+----
+5	70
+
+statement ok
+prepare label_group as select y,? as slot,aggregate(r) from m;
+
+query III rowsort
+execute label_group(8);
+----
+1	8	30
+2	8	40
+
+# Row-dependent expressions remain grouping dimensions.
+statement ok
+prepare scale_dimension as select y*? as k,aggregate(r) from m;
+
+query II rowsort
+execute scale_dimension(4);
+----
+4	30
+8	40

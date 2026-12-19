@@ -351,10 +351,12 @@ string LowerNativeMeasureStatement(const string &sql, bool *inline_measures) {
     // A failed layout probe may fall back to compatibility parsing. Reject
     // unsafe table function arguments before any lowering path can do so.
     Parser inputs(*CurrentNativeYardstickParserOptions());
+    auto routed = sql;
     if (ParseNativeDefinitionSources(sql, inputs) && inputs.statements.size() == 1) {
         ValidateNativeProbeInputs(*inputs.statements[0]);
+        routed = NormalizeNativeDmlInputs(sql, *inputs.statements[0]);
     }
-    auto normalized = NormalizeNativeMeasureShorthand(ExpandStaticQuerySources(sql));
+    auto normalized = NormalizeNativeMeasureShorthand(ExpandStaticQuerySources(routed));
     auto lowered = LowerInlineMeasureDeclarations(normalized);
     if (inline_measures) *inline_measures = lowered != normalized;
     return lowered;
