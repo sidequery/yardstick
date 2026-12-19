@@ -3,6 +3,7 @@
 
 #if YARDSTICK_GRAMMAR_EXTENSION
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/extension_type_info.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/function/scalar_function.hpp"
@@ -20,9 +21,37 @@
 namespace duckdb {
 namespace {
 
-// Logical-type aliases are serialized with the type, including in persistent tables and prepared statements.
-// The versioned alias owns the finalization expression; each sN field retains its native aggregate state type.
-constexpr const char *STATE_ALIAS_PREFIX = "yardstick_state_v1:";
+constexpr const char *LEGACY_STATE_PREFIX = "yardstick_state_v1:";
+constexpr const char *STATE_ALIAS_PREFIX = "yardstick_state_v2:";
+
+// DuckDB can coerce two aliased STRUCTs to the same type before our helpers
+// bind. Put the identity in the layout too. Distinct formulas must have no
+// common field, even under case-insensitive identifier comparison.
+Identifier FormulaField(const string &formula, const LogicalType &leaves) {
+	constexpr char hex[] = "0123456789abcdef";
+	string key = "formula_";
+	auto append = [&](const string &component) {
+		for (unsigned char ch : component) {
+			key += hex[ch >> 4];
+			key += hex[ch & 15];
+		}
+		key += '_';
+	};
+	append(formula);
+	// The same scalar expression can finalize different native aggregates.
+	// DuckDB displays all of these as AGGREGATE_STATE. Preserve the native
+	// signature, including constant parameters and ordering, in field order.
+	for (auto &leaf : StructType::GetChildTypes(leaves)) {
+		auto info = leaf.second.GetExtensionInfo();
+		if (!info) throw BinderException("Missing aggregate state signature");
+		append(leaf.second.WithAlias("").ToString());
+		for (auto name : {"function_name", "parameters", "order_bys"}) {
+			auto entry = info->properties.find(name);
+			append(entry == info->properties.end() ? "" : entry->second.ToSQLString());
+		}
+	}
+	return Identifier(key);
+}
 
 struct StateExpressionData : FunctionData {
 	explicit StateExpressionData(unique_ptr<Expression> expression_p) : expression(std::move(expression_p)) {
@@ -60,7 +89,8 @@ unique_ptr<Expression> ExtractState(ClientContext &context, const Expression &st
 
 bool IsCompositeState(const LogicalType &type) {
 	return type.id() == LogicalTypeId::STRUCT && type.HasAlias() &&
-	       StringUtil::StartsWith(type.GetAlias(), STATE_ALIAS_PREFIX);
+	       (StringUtil::StartsWith(type.GetAlias(), STATE_ALIAS_PREFIX) ||
+	        StringUtil::StartsWith(type.GetAlias(), LEGACY_STATE_PREFIX));
 }
 
 void ValidateFields(const LogicalType &type) {
@@ -73,6 +103,36 @@ void ValidateFields(const LogicalType &type) {
 			throw BinderException("yardstick_state fields must be native aggregate states named s0, s1, ... in order");
 		}
 	}
+}
+
+unique_ptr<Expression> StateFields(ClientContext &context, const Expression &state, string &formula) {
+	auto &type = state.GetReturnType();
+	auto alias = type.GetAlias();
+	if (StringUtil::StartsWith(alias, LEGACY_STATE_PREFIX)) {
+		formula = alias.substr(string(LEGACY_STATE_PREFIX).size());
+		ValidateFields(type);
+		return state.Copy();
+	}
+	formula = alias.substr(string(STATE_ALIAS_PREFIX).size());
+	auto &fields = StructType::GetChildTypes(type);
+	if (fields.size() != 1) {
+		throw BinderException("yardstick_state requires matching state formulas");
+	}
+	ValidateFields(fields[0].second);
+	auto key = FormulaField(formula, fields[0].second);
+	if (fields[0].first != key) {
+		throw BinderException("yardstick_state requires matching state formulas and aggregate types");
+	}
+	return ExtractState(context, state, key);
+}
+
+unique_ptr<Expression> PackState(ClientContext &context, unique_ptr<Expression> fields, const string &formula) {
+	fields->SetAlias(FormulaField(formula, fields->GetReturnType()));
+	vector<unique_ptr<Expression>> arguments;
+	arguments.push_back(std::move(fields));
+	auto packed = BindNative(context, "struct_pack", std::move(arguments));
+	auto type = packed->GetReturnType().WithAlias(string(STATE_ALIAS_PREFIX) + formula);
+	return BoundCastExpression::AddCastToType(context, std::move(packed), type);
 }
 
 class StateFormulaBinder : public ConstantBinder {
@@ -141,8 +201,9 @@ unique_ptr<FunctionData> BindState(BindScalarFunctionInput &input) {
 	auto canonical_formula = formula->ToString();
 	// Validate the complete formula now, rather than storing a state that only fails at finalization time.
 	BindFormula(input.GetClientContext(), state, std::move(formula));
-	auto type = state.GetReturnType().WithAlias(string(STATE_ALIAS_PREFIX) + canonical_formula);
-	auto result = BoundCastExpression::AddCastToType(input.GetClientContext(), state.Copy(), type);
+	auto result = PackState(input.GetClientContext(), state.Copy(), canonical_formula);
+	auto null_value = make_uniq<BoundConstantExpression>(Value(result->GetReturnType()));
+	result = IfNull(state, std::move(null_value), std::move(result));
 	return ReturnExpression(input, std::move(result));
 }
 
@@ -160,9 +221,9 @@ unique_ptr<FunctionData> BindFinalize(BindScalarFunctionInput &input) {
 	if (!IsCompositeState(type)) {
 		throw BinderException("yardstick_finalize requires a native aggregate state or yardstick_state");
 	}
-	ValidateFields(type);
-	auto formula = type.GetAlias().substr(string(STATE_ALIAS_PREFIX).size());
-	auto result = BindFormula(input.GetClientContext(), state, ParseFormula(formula));
+	string formula;
+	auto fields = StateFields(input.GetClientContext(), state, formula);
+	auto result = BindFormula(input.GetClientContext(), *fields, ParseFormula(formula));
 	auto null_value = make_uniq<BoundConstantExpression>(Value(result->GetReturnType()));
 	return ReturnExpression(input, IfNull(state, std::move(null_value), std::move(result)));
 }
@@ -191,18 +252,22 @@ unique_ptr<FunctionData> BindCombine(BindScalarFunctionInput &input) {
 		arguments.push_back(right.Copy());
 		return ReturnExpression(input, BindNative(input.GetClientContext(), "combine", std::move(arguments)));
 	}
-	ValidateFields(type);
+	string formula;
+	auto left_fields = StateFields(input.GetClientContext(), left, formula);
+	auto right_fields = StateFields(input.GetClientContext(), right, formula);
 	vector<unique_ptr<Expression>> fields;
-	for (auto &field : StructType::GetChildTypes(type)) {
+	for (auto &field : StructType::GetChildTypes(left_fields->GetReturnType())) {
 		vector<unique_ptr<Expression>> arguments;
-		arguments.push_back(ExtractState(input.GetClientContext(), left, field.first));
-		arguments.push_back(ExtractState(input.GetClientContext(), right, field.first));
+		arguments.push_back(ExtractState(input.GetClientContext(), *left_fields, field.first));
+		arguments.push_back(ExtractState(input.GetClientContext(), *right_fields, field.first));
 		auto combined = BindNative(input.GetClientContext(), "combine", std::move(arguments));
 		combined->SetAlias(field.first);
 		fields.push_back(std::move(combined));
 	}
 	auto packed = BindNative(input.GetClientContext(), "struct_pack", std::move(fields));
-	auto result = BoundCastExpression::AddCastToType(input.GetClientContext(), std::move(packed), type);
+	auto result = StringUtil::StartsWith(type.GetAlias(), LEGACY_STATE_PREFIX)
+	                  ? BoundCastExpression::AddCastToType(input.GetClientContext(), std::move(packed), type)
+	                  : PackState(input.GetClientContext(), std::move(packed), formula);
 	result = IfNull(right, left.Copy(), std::move(result));
 	result = IfNull(left, right.Copy(), std::move(result));
 	return ReturnExpression(input, std::move(result));

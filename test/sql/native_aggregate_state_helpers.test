@@ -48,7 +48,7 @@ EXECUTE finalize_composite;
 0.5
 
 query I
-SELECT count(*) FROM composite_state_shards WHERE starts_with(typeof(state), 'yardstick_state_v1:');
+SELECT count(*) FROM composite_state_shards WHERE starts_with(typeof(state), 'yardstick_state_v2:');
 ----
 2
 

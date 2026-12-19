@@ -1,0 +1,29 @@
+# name: test/sql/native_fifth_states.test
+# description: Keep the finalization formula through DuckDB state type coercion.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+# Even identical scalar formulas require compatible native leaves.
+statement ok
+create table sums as select yardstick_state('s0+1',struct_pack(s0:=sum(i) export_state)) s from range(3) t(i);
+
+statement error
+insert into sums select yardstick_state('s0+1',struct_pack(s0:=count(i) export_state)) s from range(3) t(i);
+----
+STRUCT to STRUCT cast must have at least one matching member
+
+query I
+select yardstick_finalize(s) from sums;
+----
+4
+
+# A literal's case is significant even though DuckDB field names ignore case.
+statement error
+select yardstick_state('s0 || ''a''',struct_pack(s0:=sum(i) export_state)) from range(2) t(i)
+union all
+select yardstick_state('s0 || ''A''',struct_pack(s0:=sum(i) export_state)) from range(2) t(i);
+----
+STRUCT to STRUCT cast must have at least one matching member
