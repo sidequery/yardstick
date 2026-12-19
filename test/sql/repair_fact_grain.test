@@ -1,0 +1,124 @@
+# name: test/sql/repair_fact_grain.test
+# description: R16. Selecting visible rows retains each contributing fact once.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+CREATE TABLE grain_facts(y INTEGER, r VARCHAR, x INTEGER);
+
+statement ok
+INSERT INTO grain_facts VALUES (1,'N',10), (1,'S',20), (2,'N',40), (2,'S',80);
+
+# R16. Hidden payload must not turn one visible year into two DISTINCT keys.
+statement ok
+CREATE VIEW grain_distinct AS
+SELECT DISTINCT y, sum(x) AS MEASURE fm, count(*) AS MEASURE fn
+FROM grain_facts ORDER BY y LIMIT 2;
+
+query III
+SELECT count(*), aggregate(fm), aggregate(fn) FROM grain_distinct;
+----
+2	150	4
+
+statement ok
+CREATE VIEW grain_offset AS
+SELECT DISTINCT y AS yr, sum(x) AS MEASURE fm, count(*) AS MEASURE fn
+FROM grain_facts ORDER BY 1 LIMIT 1 OFFSET 1;
+
+query III
+SELECT count(*), aggregate(fm) AT (ALL), aggregate(fn) FROM grain_offset;
+----
+1	120	2
+
+# R16. An ordering expression outside the visible key must not split it.
+statement ok
+CREATE VIEW grain_order AS
+SELECT DISTINCT y, sum(x) AS MEASURE fm
+FROM grain_facts AS f ORDER BY f.x DESC NULLS LAST, f.y LIMIT 1;
+
+query II
+SELECT count(*), aggregate(fm) FROM grain_order;
+----
+1	120
+
+# ORDER BY uses the output alias when it collides with an input name.
+statement ok
+CREATE VIEW grain_alias AS
+SELECT DISTINCT -y AS y, sum(x) AS MEASURE fm
+FROM grain_facts ORDER BY y LIMIT 1;
+
+query II
+SELECT count(*), aggregate(fm) FROM grain_alias;
+----
+1	120
+
+# DISTINCT ON chooses the winning fact per key, unlike plain DISTINCT.
+statement ok
+CREATE VIEW grain_winners AS
+SELECT DISTINCT ON (y) y, sum(x) AS MEASURE fm
+FROM grain_facts ORDER BY y, x;
+
+query II
+SELECT count(*), aggregate(fm) FROM grain_winners;
+----
+2	50
+
+# R16. The grand total overlaps both year groups.
+statement ok
+CREATE VIEW grain_rollup AS
+SELECT y, sum(x) AS MEASURE fm, count(*) AS MEASURE fn
+FROM grain_facts GROUP BY ROLLUP(y) HAVING count(*) > 0;
+
+query III
+SELECT count(*), aggregate(fm), aggregate(fn) FROM grain_rollup;
+----
+3	150	4
+
+query III rowsort
+SELECT y, aggregate(fm), aggregate(fn) FROM grain_rollup;
+----
+1	30	2
+2	120	2
+NULL	150	4
+
+query III
+SELECT count(*), aggregate(fm), aggregate(fn) FROM grain_rollup WHERE y IS NULL OR y = 2;
+----
+2	150	4
+
+# R16. A global aggregate retains every fact when its one output row survives.
+statement ok
+CREATE VIEW grain_global AS
+SELECT max(y), sum(x) AS MEASURE fm, count(*) AS MEASURE fn
+FROM grain_facts LIMIT 1;
+
+query III
+SELECT count(*), aggregate(fm), aggregate(fn) FROM grain_global;
+----
+1	150	4
+
+statement ok
+CREATE VIEW grain_empty(last_year, fm, fn) AS
+SELECT max(y), sum(x) AS MEASURE fm, count(*) AS MEASURE fn
+FROM grain_facts WHERE false LIMIT 1;
+
+query III
+SELECT count(*), aggregate(fm), aggregate(fn) FROM grain_empty;
+----
+1	NULL	0
+
+# R16. Equal-valued input rows have separate identities. Only groups that
+# survive HAVING contribute, including when several such groups overlap.
+statement ok
+INSERT INTO grain_facts VALUES (1,'N',10);
+
+statement ok
+CREATE VIEW grain_sets AS
+SELECT y, r, sum(x) AS MEASURE fm, count(*) AS MEASURE fn
+FROM grain_facts GROUP BY GROUPING SETS ((y), (r)) HAVING count(*) > 2;
+
+query III
+SELECT count(*), aggregate(fm), aggregate(fn) FROM grain_sets;
+----
+2	80	4

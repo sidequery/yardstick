@@ -1,0 +1,145 @@
+# name: test/sql/native_repair_lineage.test
+# description: Projected measures retain their source identities, grouping and declaration scope.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table line_facts(y int, d int, x int);
+
+statement ok
+insert into line_facts values (1,1,10), (1,2,20), (2,1,40);
+
+statement ok
+create view line_metrics as
+select y,d,sum(x) as measure m,m at (set y=current y-1) as measure prior
+from line_facts;
+
+# R10. A stored declaration sees its own WITH, including earlier siblings.
+statement ok
+create view line_doubled as
+with q as (select y,m from line_metrics where d=1)
+select y,m*2 as measure doubled from q;
+
+query II rowsort
+select y,doubled from line_doubled;
+----
+1	20
+2	80
+
+statement ok
+create view line_chain as
+with q as (select y,m from line_metrics where d=1),
+     r as (select * from q where y<=2)
+select y,m from r;
+
+query II rowsort
+select y,m from line_chain;
+----
+1	10
+2	40
+
+# Schema probes must see the grouped measure as a forwarded column.
+query III rowsort
+with input_rows as (select y,m from line_metrics),
+     -- The sibling binding must survive comments between CTEs.
+     a as (select y,m from input_rows group by y),
+     b as (select y, sum(a.y) as measure years, a.m*2 as measure doubled from a)
+select y,aggregate(years),aggregate(doubled) from b;
+----
+1	1	60
+2	2	80
+
+statement ok
+create view line_grouped as
+with a as (select y,m from line_metrics group by y)
+select y,a.m*2 as measure doubled from a;
+
+query II rowsort
+select y,doubled from line_grouped;
+----
+1	60
+2	80
+
+# R12. A grouped projection can filter or rank by the very measure it forwards.
+query II
+with a as (select y,m from line_metrics group by y having m>35)
+select y,aggregate(m) from a;
+----
+2	40
+
+query II
+with a as (select y,m from line_metrics group by y order by m desc limit 1)
+select y,aggregate(m) from a;
+----
+2	40
+
+# R09. Only dimension references inside AT are renamed.
+query II rowsort
+with a as (select y as z,prior from line_metrics)
+select z,aggregate(prior) from a;
+----
+1	NULL
+2	30
+
+statement ok
+create view line_renamed as select y as "fiscal year",prior as previous from line_metrics;
+
+query II rowsort
+select "fiscal year",previous from line_renamed;
+----
+1	NULL
+2	30
+
+# R06. LIMIT and ROWS count visible rows, while a measure sees all their inputs.
+query II
+with a as (select y,m from line_metrics group by y),
+     b as (select * from a order by y limit 1)
+select y,aggregate(m) from b;
+----
+1	30
+
+query II rowsort
+with a as (select y,m from line_metrics group by y)
+select y,aggregate(m) over (order by y rows 1 preceding) from a;
+----
+1	30
+2	70
+
+query II rowsort
+with a as (select distinct y,m from line_metrics)
+select y,aggregate(m) over (order by y rows 1 preceding) from a;
+----
+1	30
+2	70
+
+# Rollup members can share identities. The total still counts each fact once.
+query II
+with a as (select y,m from line_metrics group by rollup(y))
+select count(*),aggregate(m) from a;
+----
+3	70
+
+query III rowsort
+with a as (select y,m from line_metrics group by rollup(y))
+select y,aggregate(m),aggregate(m) at (all) from a group by y;
+----
+1	30	70
+2	40	70
+NULL	70	70
+
+query II rowsort
+with a as (select y,m from line_metrics group by rollup(y))
+select y,aggregate(m) over (order by y nulls last rows 1 preceding) from a;
+----
+1	30
+2	70
+NULL	70
+
+query II
+with a as (select y,m from line_metrics group by rollup(y))
+select aggregate(m) filter(where y=1),aggregate(m) filter(where y is null) from a;
+----
+30	70

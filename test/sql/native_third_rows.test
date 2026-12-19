@@ -1,0 +1,217 @@
+# name: test/sql/native_third_rows.test
+# description: Direct measures preserve defining row selections and projected dimensions.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table row_t(y int,d int,x int);
+
+statement ok
+insert into row_t values (1,1,10),(1,2,20),(2,1,40);
+
+statement ok
+create view row_v as select y,d,sum(x) as measure m from row_t;
+
+# T20. A scalar scan cannot safely replay volatile row selection.
+statement ok
+set threads=1;
+
+statement ok
+create sequence row_s;
+
+statement ok
+create view row_lim as select y,d,sum(x) as measure m from row_t
+order by if(nextval('row_s')<=3,x,-x) limit 1;
+
+statement error
+select min(y),min(d),aggregate(m) from row_lim;
+----
+Cannot replay a volatile measure projection
+
+statement ok
+create view row_filter as select y,d,sum(x) as measure m from row_t where nextval('row_s')<=3;
+
+statement error
+select count(*),aggregate(m) from row_filter;
+----
+Cannot replay a volatile measure projection
+
+query III
+select y,d,aggregate(m) over() from row_lim;
+----
+1	1	10
+
+query I
+select currval('row_s');
+----
+3
+
+statement ok
+reset threads;
+
+# A deferred PREPARE probe must still check the bound plan at EXECUTE.
+statement ok
+prepare row_deferred as
+select y,sum(x) as measure rev from row_t where y=(? % 3) and nextval('row_s')<=6;
+
+statement error
+execute row_deferred(4);
+----
+Cannot replay a volatile measure projection
+
+query I
+select currval('row_s');
+----
+3
+
+# Sampling is also unsafe to replay, including inside the defining FROM.
+statement ok
+create view row_sample as select y,d,sum(x) as measure m
+from row_t tablesample reservoir(1 rows);
+
+statement error
+select count(*),aggregate(m) from row_sample;
+----
+Cannot replay a volatile measure projection
+
+statement ok
+create view row_sample_nested as select y,d,sum(x) as measure m
+from (select * from row_t using sample reservoir(1 rows));
+
+statement error
+select count(*),aggregate(m) from row_sample_nested;
+----
+Cannot replay a volatile measure projection
+
+# T21. Both aliases and computed outputs partition retained facts.
+statement ok
+create view row_grouped as select y,d as k,count(*) as cnt,min(d) as lo,
+sum(x) as measure m from row_t group by y,d;
+
+query III rowsort
+select y,k,aggregate(m) from row_grouped group by y,k;
+----
+1	1	10
+1	2	20
+2	1	40
+
+query III rowsort
+select y,lo,aggregate(m) at(visible) from row_grouped group by y,lo;
+----
+1	1	10
+1	2	20
+2	1	40
+
+statement ok
+create view row_window as select y,d as k,row_number() over(order by d,y) rn,
+sum(x) as measure m from row_t;
+
+query III rowsort
+select y,rn,aggregate(m) from row_window group by y,rn;
+----
+1	1	10
+1	3	20
+2	2	40
+
+# T24. Empty expansions discard inputs, nonempty expansions contribute once.
+statement ok
+create view row_empty as select y,unnest(range(1,d)) u,sum(x) as measure m,
+count(*) as measure n from row_t;
+
+query III
+select count(*),aggregate(m),aggregate(n) from row_empty;
+----
+1	20	1
+
+statement ok
+create view row_expanded as select y,unnest([1,2]) u,sum(x) as measure m,
+count(*) as measure n from row_t order by y,d,u limit 2;
+
+query IIII
+select count(*),aggregate(m),aggregate(n),aggregate(m) filter(where u=2) from row_expanded;
+----
+2	10	1	10
+
+statement ok
+create view row_nested as select y,unnest([1,2])+1 u,sum(x) as measure m,
+count(*) as measure n from (select * from row_t union all select * from row_t);
+
+query III
+select count(*),aggregate(m),aggregate(n) from row_nested;
+----
+12	140	6
+
+statement ok
+create view row_grouped_expanded as select distinct y,unnest([1,2]) u,
+sum(x) as measure m,count(*) as measure n from row_t group by y;
+
+query III
+select count(*),aggregate(m),aggregate(n) from row_grouped_expanded;
+----
+4	70	3
+
+# T27. Resolve aliases in the declaring scope before nesting the projection.
+query III rowsort
+with a as (select y,d,m,row_number() over(order by d,y) as rn from row_v qualify rn<=2)
+select y,rn,aggregate(m) at(all) from a group by y,rn;
+----
+1	1	50
+2	2	50
+
+query II
+with a as (select y,d,m,row_number() over(order by d,y) as rn from row_v qualify rn<=2)
+select count(*),aggregate(m) at(all) from a;
+----
+2	50
+
+query III rowsort
+with a(yr,day_key,m,ranked) as
+    (select y,d,m,row_number() over(order by d,y) as rn from row_v qualify rn<=2)
+select yr,ranked,aggregate(m) at(all) from a group by yr,ranked;
+----
+1	1	50
+2	2	50
+
+statement ok
+create view row_qualified as select y,d,row_number() over(order by d,y) as rn,
+sum(x) as measure m from row_t qualify rn<=2;
+
+query III rowsort
+select y,rn,aggregate(m) at(all) from row_qualified group by y,rn;
+----
+1	1	50
+2	2	50
+
+statement ok
+create view row_where as select y,d+1 as z,sum(x) as measure m from row_t where z=2;
+
+query III rowsort
+select y,z,aggregate(m) at(all) from row_where group by y,z;
+----
+1	2	50
+2	2	50
+
+query III rowsort
+select y,z,aggregate(m) over() from row_where;
+----
+1	2	50
+2	2	50
+
+query III rowsort
+with a as (select y,d+1 as z,m from row_v where z=2)
+select y,z,aggregate(m) at(all) from a group by y,z;
+----
+1	2	50
+2	2	50
+
+# FROM names take precedence over the SELECT alias in a WHERE predicate.
+statement ok
+create view row_shadow as select y,d+1 as d,sum(x) as measure m from row_t where d=2;
+
+query III
+select y,d,aggregate(m) at(all) from row_shadow group by y,d;
+----
+1	3	20

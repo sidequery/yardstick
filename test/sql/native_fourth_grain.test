@@ -1,0 +1,323 @@
+# name: test/sql/native_fourth_grain.test
+# description: Retain the original facts of each visible projection row.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table grain_t as select * from (values (1,1,10),(1,2,20),(2,1,40)) f(y,d,x);
+
+statement ok
+create view grain_v as select y,d,sum(x) as measure m from grain_t;
+
+# F30. DuckDB adds hidden projection expressions for ORDER BY and DISTINCT ON.
+statement ok
+create view grain_order as select y,sum(x) as measure m from grain_t order by unnest([1,2]),x limit 4;
+
+query II
+select count(*),aggregate(m) from grain_order;
+----
+4	70
+
+query II
+select distinct aggregate(m) over(),aggregate(m) over() at(all) from grain_order;
+----
+70	70
+
+statement ok
+create view grain_empty as select y,sum(x) as measure m from grain_t order by unnest(range(1,d)),x;
+
+query II
+select count(*),aggregate(m) from grain_empty;
+----
+1	20
+
+query II
+select aggregate(m) over(),aggregate(m) over() at(all) from grain_empty;
+----
+20	20
+
+statement ok
+create view grain_winners as select distinct on(unnest([1,2])) y,sum(x) as measure m from grain_t order by x;
+
+query II
+select count(*),aggregate(m) from grain_winners;
+----
+2	10
+
+query II
+select distinct aggregate(m) over(),aggregate(m) over() at(all) from grain_winners;
+----
+10	10
+
+query II
+with a as (select y,m from grain_v order by unnest([1,2]),y)
+select count(*),aggregate(m) from a;
+----
+6	70
+
+query I
+with a as (select distinct on(unnest([1,2])) y,m from grain_v order by y,d)
+select distinct aggregate(m) over() from a;
+----
+10
+
+# A grouping key can expand rows before the ordinary aggregates execute.
+statement ok
+create view grain_group_expand as select unnest([1,2]) u,sum(x) as measure m from grain_t group by u;
+
+query II
+select count(*),aggregate(m) from grain_group_expand;
+----
+2	70
+
+query III rowsort
+select u,aggregate(m),aggregate(m) at(all) from grain_group_expand group by u;
+----
+1	70	70
+2	70	70
+
+query III rowsort
+select u,aggregate(m) over(),aggregate(m) over() at(all) from grain_group_expand;
+----
+1	70	70
+2	70	70
+
+# F31. Bind local aliases before applying an outer positional name list.
+query III
+with a(yr,mm) as (select -y as y,m from grain_v order by y,d limit 1)
+select yr,aggregate(mm),aggregate(mm) at(all) from a group by yr;
+----
+-2	40	40
+
+query II
+with a(yr,mm) as (select -y as y,m from grain_v order by y,d limit 1)
+select yr,aggregate(mm) over() from a;
+----
+-2	40
+
+query II
+select yr,aggregate(mm) from (select -y as y,m from grain_v order by y,d limit 1) a(yr,mm) group by yr;
+----
+-2	40
+
+query II
+with a(yr,mm) as (select y+1 as yy,m from grain_v group by yy order by yy desc limit 1)
+select yr,aggregate(mm) from a group by yr;
+----
+3	40
+
+query II
+with a(yr,mm) as (select distinct y+1 as yy,m from grain_v order by yy desc limit 1)
+select yr,aggregate(mm) over() from a;
+----
+3	40
+
+statement ok
+create view grain_rename(yr,mm) as select -y as y,m from grain_v order by y,d limit 1;
+
+query II
+select yr,aggregate(mm) over() from grain_rename;
+----
+-2	40
+
+query II
+select yr,aggregate(mm) from grain_rename group by yr;
+----
+-2	40
+
+# F32. Source columns are present in the payload even if the SELECT omits them.
+statement ok
+create table grain_fields as select x as fact,x as fact_id,d as projection from grain_t;
+
+statement ok
+create view grain_fields_grouped as
+select unnest([fact,fact+1]) u,sum(fact_id) as measure m,sum(projection) as measure p
+from grain_fields group by u;
+
+query III
+select count(*),aggregate(m),aggregate(p) from grain_fields_grouped;
+----
+6	70	4
+
+query III
+select u,aggregate(m),aggregate(p) from grain_fields_grouped group by u order by u;
+----
+10	10	1
+11	10	1
+20	20	2
+21	20	2
+40	40	1
+41	40	1
+
+statement ok
+create table grain_hidden as select 1 as __yardstick_fact_id, 0 as __yardstick_projection,
+       0 as __yardstick_projection_, * from grain_t;
+
+statement ok
+create view grain_roll as select y,sum(x) as measure m,count(*) as measure n from grain_hidden group by rollup(y);
+
+query III
+select count(*),aggregate(m),aggregate(n) from grain_roll;
+----
+3	70	3
+
+query III rowsort
+select y,aggregate(m),aggregate(n) from grain_roll group by y;
+----
+1	30	2
+2	40	1
+NULL	70	3
+
+query II
+select distinct aggregate(m) over(),aggregate(n) over() at(all) from grain_roll;
+----
+70	3
+
+# F33. Inspect operators introduced by macro expansion in this SELECT.
+statement ok
+create macro grain_dup(q) as unnest([q,q+1]);
+
+statement ok
+create view grain_macro as select y,grain_dup(y) u,sum(x) as measure m from grain_t order by x,u limit 2;
+
+query II
+select count(*),aggregate(m) from grain_macro;
+----
+2	10
+
+query II
+select distinct aggregate(m) over(),aggregate(m) over() at(all) from grain_macro;
+----
+10	10
+
+query II
+with a as (select y,grain_dup(d) u,m from grain_v)
+select count(*),aggregate(m) from a;
+----
+6	70
+
+query I
+with a as (select y,grain_dup(d) u,m from grain_v)
+select distinct aggregate(m) over() from a;
+----
+70
+
+statement ok
+create macro grain_max(q) as max(q);
+
+statement ok
+create view grain_global as select grain_max(y) k,sum(x) as measure m from grain_t limit 1;
+
+query III
+select k,count(*),aggregate(m) from grain_global group by k;
+----
+2	1	70
+
+query II
+select k,aggregate(m) over() from grain_global;
+----
+2	70
+
+statement ok
+create macro grain_rank(q) as row_number() over(order by q);
+
+statement ok
+create view grain_ranked as select grain_rank(x) k,sum(x) as measure m from grain_t;
+
+query II
+select k,aggregate(m) from grain_ranked group by k order by k;
+----
+1	10
+2	20
+3	40
+
+query II
+select k,aggregate(m) over() at(where k=2) from grain_ranked order by k;
+----
+1	20
+2	20
+3	20
+
+# F34. A forwarded measure in a global aggregate represents all the input facts.
+query II
+with a as (select max(y) hi,m from grain_v)
+select hi,aggregate(m) from a group by hi;
+----
+2	70
+
+query II
+with a as (select max(y) hi,m from grain_v)
+select hi,aggregate(m) over() from a;
+----
+2	70
+
+query II
+with a as (select count(*) n,m from grain_v where false)
+select n,aggregate(m) from a group by n;
+----
+0	NULL
+
+statement ok
+create view grain_forward as select max(y) hi,m from grain_v;
+
+query II
+select hi,aggregate(m) from grain_forward group by hi;
+----
+2	70
+
+query II
+select hi,aggregate(m) over() from grain_forward;
+----
+2	70
+
+# The ordinary aggregate can itself be hidden behind a macro.
+query II
+select grain_max(y),aggregate(m) from grain_v;
+----
+2	70
+
+statement ok
+create view grain_forward_macro as select grain_max(y) hi,m from grain_v;
+
+query II
+select hi,aggregate(m) from grain_forward_macro group by hi;
+----
+2	70
+
+query II
+select hi,aggregate(m) over() from grain_forward_macro;
+----
+2	70
+
+query II
+with a as (select grain_max(y) hi,m from grain_v)
+select hi,aggregate(m) from a group by hi;
+----
+2	70
+
+query II
+with a as (select grain_max(y) hi,m from grain_v)
+select hi,aggregate(m) over() from a;
+----
+2	70
+
+query II
+with a as (select m from grain_v having true)
+select count(*),aggregate(m) from a;
+----
+1	70
+
+query II
+with a as (select m from grain_v order by max(y))
+select count(*),aggregate(m) from a;
+----
+1	70
+
+query II
+with a as (select m from grain_v order by grain_max(y))
+select count(*),aggregate(m) from a;
+----
+1	70

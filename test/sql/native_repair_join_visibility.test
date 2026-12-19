@@ -1,0 +1,21 @@
+# name: test/sql/native_repair_join_visibility.test
+# description: Joined measure decorations retain the side named by the caller.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE repair_filter_sales AS SELECT * FROM (VALUES (1,10),(1,20),(2,40)) t(y,x);
+
+statement ok
+CREATE VIEW repair_filter_v AS SELECT y,sum(x) AS MEASURE m FROM repair_filter_sales;
+
+# R17. Group on a computed key from a while recomputing and filtering b.
+query II rowsort
+SELECT abs(a.y), AGGREGATE(b.m) FILTER (WHERE b.y=1)
+FROM repair_filter_v a JOIN repair_filter_v b ON a.y>=b.y GROUP BY abs(a.y);
+----
+1	30
+2	30

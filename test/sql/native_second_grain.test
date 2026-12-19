@@ -1,0 +1,148 @@
+# name: test/sql/native_second_grain.test
+# description: Detect ordinary aggregates and preserve DISTINCT ordering in the declaring SELECT.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE second_facts AS SELECT * FROM (VALUES (1,10),(1,20),(2,40),(2,80)) f(y,x);
+
+# S27. Aggregate arguments must not become implicit grouping dimensions.
+statement ok
+CREATE VIEW second_measures AS SELECT y, sum(x) AS MEASURE m FROM second_facts;
+
+query I
+SELECT count_if(y=1)+aggregate(m) FROM second_measures;
+----
+152
+
+query I
+SELECT count_if(y=1)+m FROM second_measures;
+----
+152
+
+query III
+SELECT count_if(y=1), product(y), aggregate(m) FROM second_measures;
+----
+2	4	150
+
+# S36. Comments are whitespace between DISTINCT and ON.
+statement ok
+CREATE VIEW second_winners AS
+SELECT DISTINCT /* test */ ON (y) y, sum(x) AS MEASURE m FROM second_facts ORDER BY y,x;
+
+query II rowsort
+SELECT y, aggregate(m) FROM second_winners GROUP BY y;
+----
+1	10
+2	40
+
+statement ok
+CREATE VIEW second_comments AS
+SELECT DISTINCT y, sum(x) AS MEASURE m FROM second_facts
+GROUP /* grouping */ BY rollup(y) ORDER /* ordering */ BY y DESC NULLS LAST LIMIT 1;
+
+query II
+SELECT y, aggregate(m) FROM second_comments GROUP BY y;
+----
+2	120
+
+# S37. A global aggregate creates a single group with all the input facts.
+statement ok
+CREATE VIEW second_global AS
+SELECT arg_max(y,x) AS winner, product(y) AS p, approx_count_distinct(y) AS n,
+       sum(x) AS MEASURE m FROM second_facts LIMIT 1;
+
+query III
+SELECT winner, count(*), aggregate(m) FROM second_global GROUP BY winner;
+----
+2	1	150
+
+statement ok
+CREATE VIEW second_mixed AS
+SELECT sum(x)+row_number() OVER () AS a, sum(x) AS MEASURE m FROM second_facts;
+
+query III
+SELECT a, count(*), aggregate(m) FROM second_mixed GROUP BY a;
+----
+151	1	150
+
+statement ok
+CREATE VIEW second_nested AS
+SELECT sum(sum(x)) OVER () AS a, sum(x) AS MEASURE m FROM second_facts;
+
+query III
+SELECT a, count(*), aggregate(m) FROM second_nested GROUP BY a;
+----
+150	1	150
+
+query II
+SELECT a, aggregate(m) OVER () FROM second_nested;
+----
+150	150
+
+statement ok
+CREATE VIEW second_order_aggregate AS
+SELECT count(*) AS MEASURE n FROM second_facts ORDER BY max(x) LIMIT 1;
+
+query II
+SELECT count(*), aggregate(n) FROM second_order_aggregate;
+----
+1	4
+
+query I
+SELECT aggregate(n) OVER () FROM second_order_aggregate;
+----
+4
+
+# A plain window and an aggregate scoped to a subquery preserve the source rows.
+statement ok
+CREATE VIEW second_window AS
+SELECT row_number() OVER (ORDER BY x) AS rn, (SELECT max(x) FROM second_facts) AS largest,
+       sum(x) AS MEASURE m FROM second_facts ORDER BY rn LIMIT 2;
+
+query II
+SELECT count(*), aggregate(m) FROM second_window;
+----
+2	30
+
+# S38. Keep qualified, aggregate and window sort keys in their own SELECT.
+statement ok
+CREATE VIEW second_group_sort AS
+SELECT DISTINCT y, sum(x) AS MEASURE m FROM second_facts GROUP BY y ORDER BY max(x) LIMIT 1;
+
+query III
+SELECT y, aggregate(m), aggregate(m) AT (ALL) FROM second_group_sort GROUP BY y;
+----
+1	30	30
+
+statement ok
+CREATE VIEW second_qualified_sort AS
+SELECT DISTINCT y, sum(x) AS MEASURE m FROM second_facts f GROUP BY y
+ORDER BY f.y DESC NULLS LAST LIMIT 1;
+
+query II
+SELECT y, aggregate(m) FROM second_qualified_sort GROUP BY y;
+----
+2	120
+
+query II
+SELECT y, aggregate(m) OVER () FROM second_qualified_sort;
+----
+2	120
+
+statement ok
+CREATE VIEW second_window_sort AS
+SELECT DISTINCT y, sum(x) AS MEASURE m FROM second_facts ORDER BY row_number() OVER (ORDER BY x) LIMIT 1;
+
+query II
+SELECT y, aggregate(m) FROM second_window_sort GROUP BY y;
+----
+1	30
+
+query II
+SELECT y, aggregate(m) OVER () FROM second_window_sort;
+----
+1	30

@@ -1,0 +1,225 @@
+# name: test/sql/native_third_lineage.test
+# description: Preserve visible rows, original fact identities and ordered occurrences.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table third_rows(y int,d int,x int);
+
+statement ok
+insert into third_rows values (1,1,10),(1,2,20),(2,1,40);
+
+statement ok
+create view third_v as select y,d,sum(x) as measure m,first(x) as measure fx from third_rows;
+
+# T22. DISTINCT compares exposed columns even when GROUP BY has a finer grain.
+query II
+with a as (select distinct y,m from third_v group by y,d)
+select y,aggregate(m) over(order by y rows current row) from a order by y;
+----
+1	30
+2	40
+
+query II
+with a as (select distinct y,m from third_v group by y,d order by y limit 1)
+select y,aggregate(m) from a group by y;
+----
+1	30
+
+query II
+with a as (select distinct y,m from third_v order by d desc,y limit 1)
+select y,aggregate(m) from a group by y;
+----
+1	30
+
+query II
+with a as (select distinct y+1 as z,m from third_v group by y,d order by z+1 desc limit 1)
+select z,aggregate(m) from a;
+----
+3	40
+
+# T23. A DISTINCT wrapper must retain the inner grouping and expansion flags.
+statement ok
+create view third_dr as select distinct y,sum(x) as measure m from third_rows group by rollup(y);
+
+query II
+with a as (select y,m from third_dr) select count(*),aggregate(m) from a;
+----
+3	70
+
+query II rowsort
+with a as (select y,m from third_dr) select y,aggregate(m) over() from a;
+----
+1	70
+2	70
+NULL	70
+
+statement ok
+create view third_sets as select distinct y,sum(x) as measure m from third_rows group by grouping sets((y),(d));
+
+query II
+with a as (select y,m from third_sets) select count(*),aggregate(m) from a;
+----
+3	70
+
+statement ok
+create view third_expand as select distinct y,unnest([1,2]) u,sum(x) as measure m from third_rows;
+
+query II
+with a as (select y,m from third_expand) select count(*),aggregate(m) from a;
+----
+4	70
+
+statement ok
+create view third_empty as
+select distinct max(y) my,sum(x) as measure m,count(*) as measure n from third_rows where false;
+
+query III
+with a as (select my,n,m from third_empty)
+select my,aggregate(n) over(),aggregate(m) over() from a;
+----
+NULL	0	NULL
+
+# T25. Choose each fact's first occurrence under caller ordering.
+statement ok
+set threads=1;
+
+query I
+with a as (select y,d,unnest([1,3-d]) u,fx from third_v)
+select distinct aggregate(fx order by u desc,d desc,y desc) over() from a;
+----
+40
+
+query I
+with a as (select y,d,unnest([3-d,1]) u,fx from third_v)
+select aggregate(fx order by u desc,d desc,y desc) from a;
+----
+40
+
+query II
+with a as (select y,d,unnest([3-d,1]) u,fx from third_v)
+select aggregate(fx order by u desc,d desc,y desc) filter(where u=1),
+       aggregate(fx order by u desc,d desc,y desc) filter(where u>0) at(all) from a;
+----
+20	40
+
+statement ok
+create sequence third_sort_seq;
+
+query I
+with a as (select y,d,unnest([3-d,1]) u,fx from third_v)
+select aggregate(fx order by u desc,d desc,y desc,nextval('third_sort_seq')) from a;
+----
+40
+
+query I
+select currval('third_sort_seq');
+----
+6
+
+query I
+with a as (select y,d,unnest([3-d,1]) u,fx from third_v)
+select aggregate(fx order by u desc,d desc,y desc,nextval('third_sort_seq')) over() at(all)
+from a where y=1 and d=1 and u=1;
+----
+40
+
+query I
+select currval('third_sort_seq');
+----
+12
+
+statement ok
+reset threads;
+
+# T26. AT can replace frame membership, but the defining SELECT is a boundary.
+statement ok
+create view third_limit as select y,d,sum(x) as measure m from third_rows order by x limit 1;
+
+query IIII
+select y,aggregate(m) over(),aggregate(m) over() at(all),aggregate(m) over() at(where d=2) from third_limit;
+----
+1	10	10	NULL
+
+statement ok
+create view third_winners as select distinct on(y) y,d,sum(x) as measure m from third_rows order by y,d;
+
+query II
+select y,aggregate(m) over() at(all) from third_winners order by y;
+----
+1	50
+2	50
+
+statement ok
+create view third_having as select y,sum(x) as measure m from third_rows group by y having sum(x)>35;
+
+query II
+select y,aggregate(m) over() at(all) from third_having;
+----
+2	40
+
+statement ok
+create view third_roll as select y,sum(x) as measure m from third_rows group by rollup(y);
+
+query III rowsort
+select y,aggregate(m) over() at(where y is null),aggregate(m) over() at(all) from third_roll;
+----
+1	70	70
+2	70	70
+NULL	70	70
+
+statement ok
+create view third_ranked as
+select y,row_number() over(order by x) as r,sum(x) as measure m from third_rows qualify r<=2;
+
+query IIII
+select r,aggregate(m) over() at(where r=2),aggregate(m) over() at(where r=3),aggregate(m) over() at(all)
+from third_ranked order by r;
+----
+1	20	NULL	30
+2	20	NULL	30
+
+# T28. Original column names survive beside generated projection fields.
+statement ok
+create table third_private(y int,__ys_c0 int,__ys_window_source_0_id int,__yardstick_projection_1_d0 int);
+
+statement ok
+insert into third_private values (1,10,55,100),(2,20,88,200);
+
+statement ok
+create view third_collision as
+select y,sum(__ys_c0) as measure m,sum(__ys_window_source_0_id) as measure n,
+       sum(__yardstick_projection_1_d0) as measure p from third_private;
+
+query III
+with a as (select y,m,n,p from third_collision)
+select aggregate(m) over(),aggregate(n) over(),aggregate(p) over() from a;
+----
+30	143	300
+30	143	300
+
+query IIII
+with a as (select y,m,n,p from third_collision)
+select y,aggregate(m),aggregate(n),aggregate(p) from a group by y order by y;
+----
+1	10	55	100
+2	20	88	200
+
+query III
+with a as (select y as __ys_window_source_0_id,d as __ys_window_source_0_lineage,m from third_v)
+select __ys_window_source_0_id,__ys_window_source_0_lineage,aggregate(m) from a group by 1,2 order by 1,2;
+----
+1	1	10
+1	2	20
+2	1	40
+
+query II
+with a as (select y as __yardstick_projection_1_visible,m from third_v)
+select __yardstick_projection_1_visible,aggregate(m) over() from a order by 1;
+----
+1	70
+1	70
+2	70
