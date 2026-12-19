@@ -1,0 +1,66 @@
+# name: test/sql/native_third_states.test
+# description: Decorate captured formulas and combine exported states in their owning group.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table state_facts as select * from (values (1,'N',10),(1,'S',20),(2,'N',40),(2,'S',80)) t(y,r,x);
+
+# T61. Captured siblings have wrapper calls even without a modifier.
+statement ok
+create view state_nested as
+select y,r,sum(x) as measure m,(select m) as measure plain,
+       (select m at(all)) as measure shifted from state_facts;
+
+query III rowsort
+select y,aggregate(plain) filter(where r='N'),aggregate(shifted) filter(where r='N')
+from state_nested group by y;
+----
+1	10	50
+2	40	50
+
+# T62. Marker text in a string does not change a formula's kind.
+statement ok
+create view state_literal as select y,sum(case when 'AGGREGATE(' <> '' then x end) as measure m from state_facts;
+
+statement ok
+create view state_all as select y,m at(all) as measure b from state_literal;
+
+query II rowsort
+select y,aggregate(b) from state_all group by y;
+----
+1	150
+2	150
+
+# T63. Direct state helper arguments must bind as projected states.
+statement ok
+create view state_v as select y,r,sum(x) as measure m,count(*) as measure n,m-n as measure net from state_facts;
+
+query I
+select yardstick_finalize(yardstick_combine(
+    aggregate(m) filter(where y=1) export_state,aggregate(m) filter(where y=2) export_state))
+from state_v;
+----
+150
+
+query III rowsort
+select y,yardstick_finalize(yardstick_combine(
+    aggregate(m) filter(where r='N') export_state,aggregate(m) filter(where r='S') export_state)),
+    yardstick_finalize(yardstick_combine(
+    aggregate(net) filter(where r='N') export_state,aggregate(net) filter(where r='S') export_state))
+from state_v group by rollup(y);
+----
+1	30	28
+2	120	118
+NULL	150	146
+
+query I
+select yardstick_finalize(s) from (
+    select yardstick_combine(aggregate(m) filter(where y=1) export_state,
+        aggregate(m) filter(where y=2) export_state) as s from state_v
+);
+----
+150

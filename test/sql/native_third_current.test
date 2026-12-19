@@ -1,0 +1,179 @@
+# name: test/sql/native_third_current.test
+# description: Ordered CURRENT captures, typed choices and independent restrictions.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE choice_facts AS SELECT * FROM
+    (VALUES (1,'N',10),(1,'S',20),(2,'N',40),(2,'S',80)) t(y,r,x);
+
+statement ok
+CREATE VIEW choice_metrics AS SELECT y,r,sum(x) AS MEASURE m FROM choice_facts;
+
+# T29. CURRENT is frozen before WHERE replaces the context. Replacing
+# the dimension later must not also remove that captured value.
+query IIII
+SELECT AGGREGATE(m) AT (SET y=2 WHERE CURRENT y=1 ALL y),
+       AGGREGATE(m) AT (SET y=2 WHERE y=CURRENT y SET y=CURRENT y-1),
+       AGGREGATE(m) AT (SET y=2 WHERE r=if(CURRENT y=2,'N','S') SET y=1),
+       AGGREGATE(m) AT (SET y IN (2,2) WHERE y=CURRENT y SET y=1)
+FROM choice_metrics;
+----
+NULL	30	10	30
+
+query I
+SELECT AGGREGATE(m) AT (SET y=2 SET y=CURRENT y-1
+    WHERE '$__yardstick_context_current_0_' LIKE '$__yardstick%' AND y=1)
+FROM choice_metrics;
+----
+30
+
+# T30. A fractional choice must not round to an integer when observed later.
+query III
+SELECT AGGREGATE(m) AT (SET y=1.5 SET y=CURRENT y-1),
+       AGGREGATE(m) AT (SET y=2.0 SET y=CURRENT y-1),
+       AGGREGATE(m) AT (SET y IN (1.5,2) SET y=CURRENT y-1)
+FROM choice_metrics;
+----
+NULL	30	30
+
+# T32. Intersect the constraints even when only one supplies a finite list.
+query III
+SELECT AGGREGATE(m) AT (SET y=2 VISIBLE SET y=CURRENT y-1),
+       AGGREGATE(m) AT (WHERE y=2 VISIBLE SET y=CURRENT y-1),
+       AGGREGATE(m) AT (SET y IN (1,2) VISIBLE SET y=CURRENT y+1)
+FROM choice_metrics WHERE y<2;
+----
+NULL	NULL	120
+
+query I
+SELECT AGGREGATE(m) AT (SET y=2 VISIBLE SET y=CURRENT y-1)
+FROM choice_metrics WHERE y IS NULL;
+----
+NULL
+
+query II
+SELECT AGGREGATE(m) AT (SET y IN (1,2) VISIBLE SET y=CURRENT y-1),
+       AGGREGATE(m) AT (WHERE y IN (1,2) VISIBLE SET y=CURRENT y-1)
+FROM choice_metrics WHERE y>1 AND r='N';
+----
+10	10
+
+# T33. Earlier choices provide types without correlating the volatile
+# list to individual fact rows.
+statement ok
+CREATE SEQUENCE scalar_choice_calls;
+
+statement ok
+PRAGMA disable_optimizer;
+
+query I
+SELECT AGGREGATE(m) AT (SET y=1 SET y IN (CURRENT y+100,nextval('scalar_choice_calls')))
+FROM choice_metrics;
+----
+30
+
+query I
+SELECT currval('scalar_choice_calls');
+----
+1
+
+query I
+SELECT AGGREGATE(m) AT (SET y IN (2) SET y IN (CURRENT y,nextval('scalar_choice_calls'))
+                         SET y=CURRENT y-1)
+FROM choice_metrics;
+----
+30
+
+query I
+SELECT currval('scalar_choice_calls');
+----
+2
+
+query I
+SELECT AGGREGATE(m) AT (SET y=nextval('scalar_choice_calls')-2 SET y IN (CURRENT y,CURRENT y))
+FROM choice_metrics;
+----
+30
+
+query I
+SELECT currval('scalar_choice_calls');
+----
+3
+
+query I
+SELECT AGGREGATE(m) AT (SET y=2 SET y IN (CURRENT y+(SELECT 0),NULL))
+FROM choice_metrics;
+----
+120
+
+statement ok
+PRAGMA enable_optimizer;
+
+# T36. DuckDB's comparison can match both spellings of a number.
+statement ok
+CREATE TABLE text_facts AS SELECT * FROM
+    (VALUES ('01',1),('1',2),('2',4),('02',8)) t(s,x);
+
+statement ok
+CREATE VIEW text_metrics AS SELECT s,sum(x) AS MEASURE text_total FROM text_facts;
+
+query III
+SELECT AGGREGATE(text_total) AT (SET s IN (1,2)),
+       AGGREGATE(text_total) AT (SET s IN ('1','2')),
+       AGGREGATE(text_total) AT (SET s IN (1) SET s=CURRENT s)
+FROM text_metrics;
+----
+15	6	NULL
+
+query I
+SELECT AGGREGATE(text_total) AT (SET s=CURRENT s) FROM text_metrics WHERE s=1;
+----
+NULL
+
+query I
+SELECT AGGREGATE(m) AT (SET y IN (3,'3'::VARCHAR,NULL) SET y=CURRENT y-1)
+FROM choice_metrics;
+----
+120
+
+# T37. A bare grouped key belongs to the caller. A nested query may
+# shadow that key without acquiring a new outer dependency.
+query TIII rowsort
+SELECT r,AGGREGATE(m) AT (SET y IN (if(r='N',1,2)) ALL r),
+       AGGREGATE(m) AT (SET y=if(r='N',1,2) ALL r),
+       AGGREGATE(m) AT (SET y IN ((SELECT if(r='N',1,2) FROM (VALUES ('S')) t(r))) ALL r)
+FROM choice_metrics GROUP BY r;
+----
+N	30	30	120
+S	120	120	120
+
+# T38. An out-of-range value cannot match and must not throw.
+query III
+SELECT AGGREGATE(m) AT (SET y=CURRENT y-1),
+       AGGREGATE(m) AT (SET y IN (1,9999999999)),
+       AGGREGATE(m) AT (SET y IN (2,9999999999) SET y=CURRENT y-1)
+FROM choice_metrics WHERE y=9999999999;
+----
+NULL	30	30
+
+# T31. Null-safe comparison admits a computed NULL. Equality does not.
+statement ok
+INSERT INTO choice_facts VALUES (NULL,'S',160);
+
+query I
+SELECT AGGREGATE(m) AT (SET y=coalesce(CURRENT y-1,2))
+FROM choice_metrics WHERE y=2 OR y IS NOT DISTINCT FROM (SELECT NULL);
+----
+120
+
+query III
+SELECT AGGREGATE(m) AT (WHERE y=2 OR y IS NOT DISTINCT FROM (1+NULL) SET y=coalesce(CURRENT y-1,2)),
+       AGGREGATE(m) AT (WHERE y=2 OR y IS NOT DISTINCT FROM try_cast('x' AS INTEGER) SET y=coalesce(CURRENT y-1,2)),
+       AGGREGATE(m) AT (WHERE y=2 OR y=(1+NULL) SET y=coalesce(CURRENT y-1,2))
+FROM choice_metrics;
+----
+120	120	30

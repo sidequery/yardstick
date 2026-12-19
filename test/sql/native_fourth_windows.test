@@ -1,0 +1,169 @@
+# name: test/sql/native_fourth_windows.test
+# description: Window contexts retain dimension identity and finite choices.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE fourth_window_f AS SELECT * FROM
+    (VALUES (1,'N',10),(1,'S',20),(2,'N',40),(2,'S',80)) f(y,r,x);
+
+statement ok
+CREATE VIEW fourth_window_v AS SELECT y,r,SUM(x) AS MEASURE m FROM fourth_window_f;
+
+# F46. Intersection and singleton checks follow the projected collation.
+statement ok
+CREATE VIEW fourth_window_ci AS SELECT y,r COLLATE nocase AS r,SUM(x) AS MEASURE m FROM fourth_window_f;
+
+query III
+SELECT DISTINCT AGGREGATE(m) OVER () AT (SET r='n' VISIBLE SET r=CURRENT r),
+       AGGREGATE(m) OVER () AT (WHERE r='N' AND r='n' SET r=CURRENT r),
+       AGGREGATE(m) OVER () AT (SET r IN ('n','N') SET r=CURRENT r)
+FROM fourth_window_ci WHERE r='N';
+----
+50	50	50
+
+query I
+SELECT DISTINCT AGGREGATE(m) OVER () AT (SET r IN ('n','N') SET r=CURRENT r)
+FROM fourth_window_v;
+----
+NULL
+
+# F47. Both neighboring integers compare equal to the same FLOAT.
+statement ok
+CREATE VIEW fourth_window_float AS SELECT y,r,SUM(x) AS MEASURE m FROM
+    (VALUES (16777215,'N',10),(16777216,'N',20),(16777217,'N',40)) f(y,r,x);
+
+query IIII
+SELECT DISTINCT AGGREGATE(m) OVER () AT (SET y=16777216::FLOAT),
+       AGGREGATE(m) OVER () AT (SET y=16777216::FLOAT SET y=CURRENT y-1),
+       AGGREGATE(m) OVER () AT (WHERE y=16777216::FLOAT SET y=CURRENT y-1),
+       AGGREGATE(m) OVER () AT (SET y=16777216::DOUBLE SET y=CURRENT y-1)
+FROM fourth_window_float;
+----
+60	NULL	NULL	10
+
+# F48. WHERE replaces frame membership. The choice 3 has no matching row.
+query IIII
+SELECT DISTINCT AGGREGATE(m) OVER () AT (WHERE y IN (2,3) SET y=CURRENT y-1),
+       AGGREGATE(m) OVER () AT (WHERE y=3 SET y=CURRENT y-1),
+       AGGREGATE(m) OVER () AT (WHERE y IN (2,3) AND y>2 SET y=CURRENT y-1),
+       AGGREGATE(m) OVER () AT (WHERE y=3 OR y=2 SET y=CURRENT y-1)
+FROM fourth_window_v;
+----
+NULL	120	120	NULL
+
+query II
+SELECT DISTINCT AGGREGATE(m) OVER () AT (WHERE y>1 VISIBLE SET y=CURRENT y-1),
+       AGGREGATE(m) OVER () AT (WHERE y>2 VISIBLE SET y=CURRENT y-1)
+FROM fourth_window_v WHERE y=2;
+----
+30	NULL
+
+# F49. Named expressions are independent of other dimensions they reference.
+query IIIII
+SELECT DISTINCT AGGREGATE(m) OVER () AT (SET abs(y)=2 SET y=1),
+       AGGREGATE(m) OVER () AT (SET abs(y)=2 ALL y),
+       AGGREGATE(m) OVER () AT (SET y+1=3 SET y=1),
+       AGGREGATE(m) OVER () AT (SET y+1=3 ALL y),
+       AGGREGATE(m) OVER () AT (SET abs(y)=2 SET ABS(y)=1)
+FROM fourth_window_v;
+----
+NULL	120	NULL	120	30
+
+# F50. Identifiers ignore case, literals retain it.
+query II
+SELECT DISTINCT AGGREGATE(m) OVER () AT (SET concat(r,'A')='NA' SET concat(r,'a')='Sa'),
+       AGGREGATE(m) OVER () AT (SET concat(r,'A')='NA' SET CONCAT(R,'A')='SA')
+FROM fourth_window_v;
+----
+NULL	100
+
+# F51. A struct field need not match a projected column with the same name.
+statement ok
+CREATE VIEW fourth_window_struct AS
+SELECT y+10 AS y,struct_pack(y:=y,r:=r) AS detail,SUM(x) AS MEASURE m FROM fourth_window_f;
+
+query IIII
+SELECT DISTINCT AGGREGATE(m) OVER () AT (SET detail.y=1),
+       AGGREGATE(m) OVER () AT (SET detail.y=11),
+       AGGREGATE(m) OVER () AT (WHERE detail.y=1),
+       AGGREGATE(m) OVER () AT (SET v.detail.y=2 SET detail.y=CURRENT v.detail.y-1)
+FROM fourth_window_struct v;
+----
+30	NULL	30	30
+
+query II
+SELECT DISTINCT AGGREGATE(m) OVER () AT (SET detail."Y"=2 SET detail.y=1),
+       AGGREGATE(m) OVER () AT (WHERE detail.Y=3 SET detail.y=CURRENT detail.y-1)
+FROM fourth_window_struct;
+----
+30	120
+
+statement ok
+CREATE VIEW fourth_window_nested AS
+SELECT struct_pack(y:=y,n:=struct_pack(y:=y)) AS detail,SUM(x) AS MEASURE m FROM fourth_window_f;
+
+query III
+SELECT DISTINCT AGGREGATE(m) OVER () AT (SET detail.y=1),
+       AGGREGATE(m) OVER () AT (SET d.detail.n.y=2),
+       AGGREGATE(m) OVER () AT (WHERE detail.y=3 SET detail.y=CURRENT detail.y-1)
+FROM fourth_window_nested d;
+----
+30	120	120
+
+# A qualified source is identified by its catalog key. Field binding still
+# uses the public relation name, even with the same view name in two schemas.
+statement ok
+CREATE SCHEMA fourth_window_aux;
+
+statement ok
+CREATE VIEW fourth_window_aux.fourth_window_struct AS
+SELECT struct_pack(y:=y) AS detail,SUM(x*10) AS MEASURE m FROM fourth_window_f;
+
+query I
+SELECT DISTINCT AGGREGATE(m) OVER () AT (SET main.fourth_window_struct.detail.y=1)
+FROM main.fourth_window_struct;
+----
+30
+
+query II
+SELECT DISTINCT AGGREGATE(l.m) OVER () AT (SET l.detail.y=1),
+       AGGREGATE(r.m) OVER () AT (SET r.detail.y=1)
+FROM fourth_window_aux.fourth_window_struct l CROSS JOIN main.fourth_window_struct r;
+----
+300	30
+
+# F54. A single subquery is a scalar operand even when IN would parse it as a relation.
+query III
+SELECT DISTINCT AGGREGATE(m) OVER () AT (SET y IN ((SELECT 1))),
+       AGGREGATE(m) OVER () AT (SET y IN ((SELECT 3)) SET y=CURRENT y-1),
+       AGGREGATE(m) OVER () AT (SET y IN ((SELECT 1 WHERE false)))
+FROM fourth_window_v;
+----
+30	120	NULL
+
+statement error
+SELECT AGGREGATE(m) OVER () AT (SET y IN ((SELECT y FROM fourth_window_f)))
+FROM fourth_window_v;
+----
+More than one row returned by a subquery
+
+# F56. Frozen captures are independent of the later candidate scan.
+query IIII
+SELECT DISTINCT AGGREGATE(m) OVER () AT (SET y=2 WHERE y BETWEEN CURRENT y AND CURRENT y SET y=1),
+       AGGREGATE(m) OVER () AT (SET y=2 WHERE y IN (CURRENT y,CURRENT y) SET y=1),
+       AGGREGATE(m) OVER () AT (SET y=2 WHERE y BETWEEN CURRENT y AND CURRENT y SET y=CURRENT y-1),
+       AGGREGATE(m) OVER () AT (SET y=2 WHERE y IN (CURRENT y,CURRENT y) SET y=CURRENT y-1)
+FROM fourth_window_v;
+----
+30	30	30	30
+
+query I
+SELECT DISTINCT AGGREGATE(m) OVER () AT (
+    SET y=2 WHERE y BETWEEN CURRENT y AND CURRENT y AND r='N' SET y=1)
+FROM fourth_window_v;
+----
+10

@@ -1,0 +1,74 @@
+# name: test/sql/repair_modifiers.test
+# description: SET evidence, quoted dimensions and declaration syntax.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+CREATE TABLE repair_facts(y INTEGER, r VARCHAR, x INTEGER);
+
+statement ok
+INSERT INTO repair_facts VALUES (1,'N',10),(1,'S',20),(2,'N',40),(2,'S',80);
+
+statement ok
+CREATE VIEW repair_metrics AS
+SELECT y,r,SUM(x) AS MEASURE repair_total,COUNT(*) AS MEASURE repair_count FROM repair_facts;
+
+# R22. A scalar subquery without outer dependencies works on empty input.
+query II
+SELECT AGGREGATE(repair_count) AT (SET y = (SELECT 2)),
+       AGGREGATE(repair_total) AT (SET y = (SELECT 1))
+FROM repair_metrics WHERE false;
+----
+2	30
+
+# R23. NULL never matches IN. Only a single distinct non-null choice proves CURRENT.
+query IIIII
+SELECT AGGREGATE(repair_total) AT (SET y IN (2,2) SET y = CURRENT y - 1),
+       AGGREGATE(repair_total) AT (SET y IN (NULL,2,NULL) SET y = CURRENT y - 1),
+       AGGREGATE(repair_total) AT (SET y IN (2,2.0) SET y = CURRENT y - 1),
+       AGGREGATE(repair_total) AT (SET y IN (1,2) SET y = CURRENT y - 1),
+       AGGREGATE(repair_total) AT (SET y IN (NULL,NULL) SET y = CURRENT y - 1)
+FROM repair_metrics;
+----
+30	30	30	NULL	NULL
+
+query II
+SELECT AGGREGATE(repair_total) AT (SET r IN ('N','N',NULL) SET r = CURRENT r),
+       AGGREGATE(repair_total) AT (SET r IN ('N','n') SET r = CURRENT r)
+FROM repair_metrics;
+----
+50	NULL
+
+# R24. A dot inside a quoted identifier is part of the dimension's name.
+statement ok
+CREATE VIEW repair_quoted AS
+SELECT y AS "event.year",SUM(x) AS MEASURE repair_sales FROM repair_facts;
+
+query I
+SELECT AGGREGATE(repair_sales) AT (SET "event.year" IN (1,2)) FROM repair_quoted;
+----
+150
+
+query III rowsort
+SELECT q."event.year", AGGREGATE(repair_sales),
+       AGGREGATE(repair_sales) AT (SET q."event.year" = CURRENT q."event.year" - 1)
+FROM repair_quoted q;
+----
+1	30	NULL
+2	120	30
+
+statement error
+SELECT AGGREGATE(repair_sales) AT (SET "event.year" = "event.year" - 1) FROM repair_quoted;
+----
+does not group by
+
+# R38. The FILTER predicate reads the base column y, even when the measure has that name.
+statement ok
+CREATE VIEW repair_filtered AS
+SELECT SUM(x) FILTER (WHERE y=1) AS MEASURE y FROM repair_facts;
+
+query I
+SELECT AGGREGATE(y) FROM repair_filtered;
+----
+30

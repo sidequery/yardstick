@@ -1,0 +1,121 @@
+# name: test/sql/second_current.test
+# description: CURRENT combines ordered constraints and typed SET membership.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+CREATE TABLE current_facts AS SELECT * FROM
+    (VALUES (1,'N',10),(1,'S',20),(2,'N',40),(2,'S',80)) f(y,r,x);
+
+statement ok
+CREATE VIEW current_metrics AS
+SELECT y,r,SUM(x) AS MEASURE current_total FROM current_facts;
+
+# S40. The same empty intersection in either order, with and without VISIBLE.
+query II
+SELECT AGGREGATE(current_total) AT (VISIBLE SET y = CURRENT y - 1),
+       AGGREGATE(current_total) AT (SET y = CURRENT y - 1)
+FROM current_metrics WHERE y=2 AND y=1;
+----
+NULL	NULL
+
+query II
+SELECT AGGREGATE(current_total) AT (VISIBLE SET y = CURRENT y - 1),
+       AGGREGATE(current_total) AT (SET y = CURRENT y - 1)
+FROM current_metrics WHERE y=1 AND y=2;
+----
+NULL	NULL
+
+query III
+SELECT AGGREGATE(current_total) AT (WHERE y=1 AND y=2 SET y=CURRENT y-1),
+       AGGREGATE(current_total) AT (WHERE y=2 AND y=1 SET y=CURRENT y-1),
+       AGGREGATE(current_total) AT (WHERE y=2 AND y='2' SET y=CURRENT y-1)
+FROM current_metrics;
+----
+NULL	NULL	30
+
+query III
+SELECT AGGREGATE(current_total) AT (WHERE y=2 AND y < 2 SET y=CURRENT y-1),
+       AGGREGATE(current_total) AT (WHERE y IN (1,2) AND y > 1 SET y=CURRENT y-1),
+       AGGREGATE(current_total) AT (WHERE y IN (1,2) AND y=2 SET y=CURRENT y-1)
+FROM current_metrics;
+----
+NULL	30	30
+
+# S41. Compare evaluated, distinct, non-null choices in the current context.
+query IIII
+SELECT AGGREGATE(current_total) AT (SET y IN (1,1+0) SET y=CURRENT y+1),
+       AGGREGATE(current_total) AT (SET y IN (2::int,NULL) SET y=CURRENT y-1),
+       AGGREGATE(current_total) AT (SET y IN (1,1+1) SET y=CURRENT y-1),
+       AGGREGATE(current_total) AT (SET y=2 SET y IN (CURRENT y,2) SET y=CURRENT y-1)
+FROM current_metrics;
+----
+120	30	NULL	30
+
+query II
+SELECT AGGREGATE(current_total) AT (SET y IN (1.5, 2.5)),
+       AGGREGATE(current_total) AT (SET y IN (1.5, 2) SET y=CURRENT y-1)
+FROM current_metrics;
+----
+NULL	30
+
+query II rowsort
+SELECT y,AGGREGATE(current_total) AT (SET y IN (CURRENT y,CURRENT y) SET y=CURRENT y-1)
+FROM current_metrics GROUP BY y;
+----
+1	NULL
+2	30
+
+# S40/S41. VISIBLE intersects the preceding choices. SET after VISIBLE
+# replaces the restriction, and ALL invalidates evidence until reintroduced.
+query IIII
+SELECT AGGREGATE(current_total) AT (SET y IN (1,2) VISIBLE SET y=CURRENT y-1),
+       AGGREGATE(current_total) AT (VISIBLE SET y IN (1,2) SET y=CURRENT y-1),
+       AGGREGATE(current_total) AT (SET y=1 VISIBLE SET y=CURRENT y-1),
+       AGGREGATE(current_total) AT (SET y=1 ALL y VISIBLE SET y=CURRENT y-1)
+FROM current_metrics WHERE y=2;
+----
+30	NULL	NULL	30
+
+# S47. CURRENT has the dimension's type, including with a string literal.
+query I
+SELECT AGGREGATE(current_total) AT (SET y=CURRENT y-1) FROM current_metrics WHERE y='2';
+----
+30
+
+query I
+SELECT AGGREGATE(current_total) AT (SET y=CURRENT y-1) FROM current_metrics WHERE y IN (2);
+----
+30
+
+query I
+SELECT AGGREGATE(current_total) AT (SET y=CURRENT y-1) FROM current_metrics WHERE y BETWEEN 2 AND 2;
+----
+30
+
+query I
+SELECT AGGREGATE(current_total) AT (SET y=CURRENT y-1) FROM current_metrics WHERE y=(SELECT 2);
+----
+30
+
+query I
+SELECT AGGREGATE(current_total) AT (SET y=CURRENT y-1) FROM current_metrics WHERE y=2 OR y=2;
+----
+30
+
+query I
+SELECT AGGREGATE(current_total) AT (SET y=CURRENT y-1) FROM current_metrics WHERE y=2 OR y=1;
+----
+NULL
+
+query I
+SELECT AGGREGATE(current_total) AT (SET y=CURRENT y-1) FROM current_metrics WHERE y=1.5;
+----
+NULL
+
+query I
+SELECT AGGREGATE(current_total) AT (SET y=CURRENT y-1)
+FROM current_metrics WHERE y=2 OR y IS NOT DISTINCT FROM NULL;
+----
+NULL

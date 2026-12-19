@@ -1,0 +1,169 @@
+# name: test/sql/native_third_dimensions.test
+# description: Recompute expression dimensions against the measure's projected columns.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table dimension_facts(y int, d int, x int);
+
+statement ok
+insert into dimension_facts values (1,1,10),(1,2,20),(2,1,40);
+
+# T35. SET and SET IN use the projected value even when a fact has the same name.
+statement ok
+create view shifted as select f.y+10 as y,f.y+20 as yy,d,sum(x) as measure m from dimension_facts f;
+
+query III
+select aggregate(m) at(set y+1=12),
+       aggregate(m) at(set abs(y) in (11)),
+       aggregate(m) at(set abs(s.yy)=22)
+from shifted s;
+----
+30	30	40
+
+query I
+select aggregate(m) at(set case when y=11 then yy else 0 end in (21)) from shifted;
+----
+30
+
+query II rowsort
+select y,aggregate(m) over() at(set abs(y) in (11)) from shifted;
+----
+11	30
+11	30
+12	30
+
+# T39. COLUMNS and explicit grouping keys use the same projection.
+statement ok
+create view bumped as select y+1 as y,sum(x) as measure m from dimension_facts;
+
+query II rowsort
+select columns('^(y|m)$')+1 from bumped;
+----
+3	31
+4	41
+
+query II rowsort
+select y+1,m from bumped;
+----
+3	30
+4	40
+
+query II rowsort
+select cast(b.y as varchar)::int+1,aggregate(m) from bumped b group by 1;
+----
+3	30
+4	40
+
+statement ok
+create view nested_fields as
+select y,struct_pack(m:=d,n:=x,child:=struct_pack(d:=d)) as detail,
+       struct_pack(m:=y) as extra,sum(x) as measure m
+from dimension_facts;
+
+query II rowsort
+select detail.m,m from nested_fields;
+----
+1	50
+2	20
+
+query II rowsort
+select detail.m,m from nested_fields group by rollup(detail.m);
+----
+1	50
+2	20
+NULL	70
+
+query II rowsort
+select abs(detail.m),m from nested_fields group by rollup(abs(detail.m));
+----
+1	50
+2	20
+NULL	70
+
+query II rowsort
+select detail.n,m from nested_fields;
+----
+10	10
+20	20
+40	40
+
+query II rowsort
+select v.detail.child.d+1,m from nested_fields v;
+----
+2	50
+3	20
+
+query III rowsort
+select y,detail.m,m from nested_fields group by y,detail.m;
+----
+1	1	10
+1	2	20
+2	1	40
+
+query II
+select aggregate(m) at(set detail.m=1),aggregate(m) at(set abs(detail.n) in (10,20))
+from nested_fields;
+----
+50	30
+
+query II
+select aggregate(m) at(where detail.m=1),aggregate(m) at(where v.detail.n=20)
+from nested_fields v;
+----
+50	20
+
+query I
+select aggregate(m) at(set detail.m=1 set extra.m=1) from nested_fields;
+----
+10
+
+# Raw structs expose the same names to the inner and outer scopes.
+statement ok
+create table raw_fields as select struct_pack(m:=d,n:=x) as detail,x,y from dimension_facts;
+
+statement ok
+create view pass_fields as select y,detail,sum(x) as measure m from raw_fields;
+
+query II rowsort
+select detail.m,m from pass_fields;
+----
+1	50
+2	20
+
+query II rowsort
+select abs(detail.m),m from pass_fields;
+----
+1	50
+2	20
+
+query II rowsort
+select detail.m,aggregate(m) at(set y=if(detail.m=1,1,2) all detail.m)
+from pass_fields group by detail.m;
+----
+1	30
+2	40
+
+statement ok
+create view field_value as select detail.m as k,sum(x) as measure m from raw_fields;
+
+query II rowsort
+select abs(k),m from field_value;
+----
+1	50
+2	20
+
+# Nested bindings in a definition stay local when a caller uses that dimension.
+statement ok
+create view local_bindings as
+select list_transform([y],lambda y:y+1)[1] as k,(select 10) as offset_value,sum(x) as measure m
+from dimension_facts;
+
+query II rowsort
+select k+offset_value,m from local_bindings;
+----
+12	30
+13	40
