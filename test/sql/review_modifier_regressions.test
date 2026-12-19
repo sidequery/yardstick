@@ -103,26 +103,26 @@ FROM modifier_review_v;
 ----
 30
 
-# A join does not restrict a measure by itself, so replacing year leaves every
-# region of the prior year visible, whatever the join matches.
+# Replacing year releases the year restriction in WHERE and JOIN. The
+# independent restriction to the matched region survives in all three forms.
 query II
 SELECT y,AGGREGATE(review_m) AT (VISIBLE SET y=y-1)
 FROM modifier_review_v JOIN (VALUES ('N')) regions(r) USING(r) WHERE y=2024;
 ----
-2024	30
+2024	10
 
 query II
 SELECT y,AGGREGATE(review_m) AT (VISIBLE SET y=y-1)
 FROM modifier_review_v JOIN (VALUES (2024,'N')) allowed(y,r) USING(y,r) WHERE y=2024;
 ----
-2024	30
+2024	10
 
 query II
 SELECT v.y,AGGREGATE(review_m) AT (VISIBLE SET y=y-1)
 FROM modifier_review_v v JOIN (VALUES (2024,'N')) allowed(y,r)
 ON v.y=allowed.y AND v.r=allowed.r WHERE v.y=2024;
 ----
-2024	30
+2024	10
 
 # A filter on a joined column is part of VISIBLE and survives replacing year.
 query II
@@ -131,13 +131,13 @@ FROM modifier_review_v JOIN (VALUES ('N',1),('S',0)) regions(r,keep) USING(r) WH
 ----
 2024	10
 
-# VISIBLE covers WHERE, not the join: duplicate matches do not multiply the
-# measure's rows and unmatched rows are not removed.
-query I
-SELECT AGGREGATE(review_m) AT (VISIBLE)
+# VISIBLE includes only matched rows, once per source row. A bare reference
+# retains the full grouping context and ignores the join filter.
+query III
+SELECT AGGREGATE(review_m), AGGREGATE(review_m) AT (VISIBLE), review_m
 FROM modifier_review_v JOIN (VALUES ('N'),('N')) regions(r) USING(r);
 ----
-150
+50	50	150
 
 # These predicates are separable after De Morgan and distributive absorption.
 query II

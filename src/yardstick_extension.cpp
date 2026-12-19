@@ -8,6 +8,8 @@
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "yardstick_parser_extension.hpp"
 #include "frontend_peg.hpp"
+#include "measure_windows.hpp"
+#include "aggregate_decorations.hpp"
 #include "aggregate_state.hpp"
 #include "definition_store.hpp"
 #include "duckdb/parser/statement/multi_statement.hpp"
@@ -38,9 +40,29 @@
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#if YARDSTICK_GRAMMAR_EXTENSION
+#include "duckdb/parser/parsed_data/create_macro_info.hpp"
+#include "native_statement_traversal.hpp"
+#include "duckdb/common/re2_regex.hpp"
+#include "duckdb/parser/expression/parameter_expression.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/lambda_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/planner/bind_context.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/tableref/emptytableref.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
+#endif
 #include "duckdb/planner/operator/logical_create.hpp"
+#include "duckdb/planner/operator/logical_prepare.hpp"
 #include <exception>
 #include <map>
+#include <optional>
 #include "duckdb/logging/logger.hpp"
 
 #include <algorithm>
@@ -101,7 +123,7 @@ extern "C" {
     void yardstick_init_parser_ffi(
         YardstickAggregateCallList* (*find_aggregates)(const char*),
         void (*free_aggregate_list)(YardstickAggregateCallList*),
-        YardstickSelectInfo* (*parse_select)(const char*, const char* const*, size_t),
+        YardstickSelectInfo* (*parse_select)(const char*, const char* const*, size_t, bool),
         void (*free_select_info)(YardstickSelectInfo*),
         YardstickExpressionInfo* (*parse_expression)(const char*),
         void (*free_expression_info)(YardstickExpressionInfo*),
@@ -115,12 +137,14 @@ extern "C" {
         char* (*expand_aggregate_call)(const char*, const char*, const YardstickAtModifier*, size_t, const char*, const char*, const char*, const char* const*, size_t),
         YardstickCurrentReferenceList* (*find_current_references)(const char*),
         void (*free_current_references)(YardstickCurrentReferenceList*),
-        int32_t (*current_where_is_single_valued)(const char*, const char*, const char*),
+        char* (*current_choices)(const char*, const char*, const char*, const char*, char**),
+        char* (*current_domain)(const char*, const char*, bool),
         int32_t (*expressions_equal)(const char*, const char*),
         YardstickQueryScopeList* (*find_query_scopes)(const char*),
         void (*free_query_scopes)(YardstickQueryScopeList*),
         char* (*rewrite_visible_filter)(const char*, const char*, const char* const*, const char* const*, size_t,
-                                        const char* const*, size_t, char**),
+                                        const char* const*, size_t, const char* const*, size_t,
+                                        const char* const*, size_t, char**, char**),
         char* (*decorate_measure)(const char*, const char*, const char* const*, const char* const*, size_t,
                                   const char* const*, size_t, const char* const*, size_t, char**),
         char* (*window_marker)(const char*, const char*, char**),
@@ -292,6 +316,50 @@ static bool ConsumeKeyword(const std::string &sql, size_t &pos, const char *keyw
     pos += keyword_len;
     return true;
 }
+
+#if YARDSTICK_GRAMMAR_EXTENSION
+string NormalizeNativeMeasureShorthand(const string &sql) {
+    // DuckDB synthesizes stars without source offsets in TABLE t and FROM t.
+    // Give each one a span, including inside DDL, CTEs and set operands.
+    std::unique_ptr<YardstickQueryScopeList, decltype(&yardstick_free_query_scopes)> scopes(
+        FindNativeYardstickQueryScopes(sql.c_str(), true), yardstick_free_query_scopes);
+    auto normalized = sql;
+    for (idx_t i = scopes ? scopes->count : 0; i > 0; i--) {
+        auto &scope = scopes->scopes[i - 1];
+        size_t pos = scope.start_pos;
+        if (ConsumeKeyword(sql, pos, "SUMMARIZE") || ConsumeKeyword(sql, pos, "DESCRIBE") ||
+            ConsumeKeyword(sql, pos, "DESC")) {
+            normalized.insert(pos, " SELECT * FROM ");
+        } else if (ConsumeKeyword(sql, pos, "TABLE")) {
+            normalized.replace(scope.start_pos, pos - scope.start_pos, "SELECT * FROM");
+        } else if (ConsumeKeyword(sql, pos, "FROM")) {
+            auto fragment = sql.substr(scope.start_pos, scope.end_pos - scope.start_pos);
+            Parser parser(*CurrentNativeYardstickParserOptions());
+            if (!ParseNativeYardstickQuery(fragment, parser) || parser.statements.size() != 1 ||
+                parser.statements[0]->type != StatementType::SELECT_STATEMENT) continue;
+            auto &node = *parser.statements[0]->Cast<SelectStatement>().node;
+            if (node.type != QueryNodeType::SELECT_NODE) continue;
+            auto &items = node.Cast<SelectNode>().select_list;
+            if (items.size() == 1 && items[0]->GetExpressionClass() == ExpressionClass::STAR &&
+                !items[0]->GetQueryLocation().IsValid()) normalized.insert(scope.start_pos, "SELECT * ");
+        }
+    }
+    return normalized;
+}
+
+string LowerNativeMeasureStatement(const string &sql, bool *inline_measures) {
+    // A failed layout probe may fall back to compatibility parsing. Reject
+    // unsafe table function arguments before any lowering path can do so.
+    Parser inputs(*CurrentNativeYardstickParserOptions());
+    if (ParseNativeDefinitionSources(sql, inputs) && inputs.statements.size() == 1) {
+        ValidateNativeProbeInputs(*inputs.statements[0]);
+    }
+    auto normalized = NormalizeNativeMeasureShorthand(ExpandStaticQuerySources(sql));
+    auto lowered = LowerInlineMeasureDeclarations(normalized);
+    if (inline_measures) *inline_measures = lowered != normalized;
+    return lowered;
+}
+#endif
 
 static bool StartsWithCreateViewStatement(const std::string &sql) {
     size_t pos = SkipWhitespaceAndComments(sql, 0);
@@ -496,6 +564,8 @@ static bool TableRefMatchesView(const std::vector<std::string> &table_name,
 }
 
 static std::string SelectPortionForTableAnalysis(const std::string &sql) {
+    auto start = SkipWhitespaceAndComments(sql, 0);
+    if (ConsumeKeyword(sql, start, "FROM")) return sql;
     std::string dollar_quote_end;
     bool in_single_quote = false;
     bool in_double_quote = false;
@@ -690,7 +760,7 @@ static bool IsExtractFromKeyword(const std::string &sql, idx_t from_pos) {
 
 static bool StatementTextReadsFromView(const std::string &sql,
                                        const std::string &view_name,
-                                       bool qualified_permanent) {
+                                       bool qualified_permanent, bool include_table_shorthand = false) {
     std::string dollar_quote_end;
     bool in_single_quote = false;
     bool in_double_quote = false;
@@ -778,7 +848,8 @@ static bool StatementTextReadsFromView(const std::string &sql,
         if (from_keyword && IsExtractFromKeyword(sql, i)) {
             continue;
         }
-        if (!from_keyword && !ConsumeKeyword(sql, pos, "JOIN") && !ConsumeKeyword(sql, pos, "PIVOT")) {
+        if (!from_keyword && !ConsumeKeyword(sql, pos, "JOIN") && !ConsumeKeyword(sql, pos, "PIVOT") &&
+            !(include_table_shorthand && ConsumeKeyword(sql, pos, "TABLE"))) {
             continue;
         }
 
@@ -938,7 +1009,7 @@ void HandleAggregateWarnings(ClientContext &context, const string &warnings) {
 }
 
 static string YardstickWrapperSql(const string &expanded_sql, const string &warnings) {
-    string wrapper_sql = "SELECT * FROM yardstick('" + EscapeSqlStringLiteral(expanded_sql) + "'";
+    string wrapper_sql = "SELECT * FROM system.main.yardstick('" + EscapeSqlStringLiteral(expanded_sql) + "'";
     if (!warnings.empty()) {
         wrapper_sql += ", '" + EscapeSqlStringLiteral(warnings) + "'";
     }
@@ -1047,6 +1118,38 @@ static idx_t FindTopLevelKeyword(const string &sql, const string &keyword, idx_t
     }
     return std::string::npos;
 }
+
+#if YARDSTICK_GRAMMAR_EXTENSION
+// The lowered body validates the declaration. Keep its semantic inputs
+// in the catalog so later invocations and PREPARE see replacements.
+void RetainSemanticMacro(BoundStatement &bound, SQLStatement &original, const string &sql) {
+    if (bound.plan->type != LogicalOperatorType::LOGICAL_CREATE_MACRO ||
+        original.type != StatementType::CREATE_STATEMENT) return;
+    auto &create = *original.Cast<CreateStatement>().info;
+    if (create.type != CatalogType::MACRO_ENTRY && create.type != CatalogType::TABLE_MACRO_ENTRY) return;
+    auto &macros = create.Cast<CreateMacroInfo>().macros;
+    auto &target = bound.plan->Cast<LogicalCreate>().info->Cast<CreateMacroInfo>();
+    // Keep the SQL in a real query source for callers DuckDB binds directly
+    // (including other macros). This preserves AT suffixes outside the AST.
+    if (macros.size() == 1 && macros[0]->parameters.empty()) {
+        auto as = FindTopLevelKeyword(sql, "AS");
+        if (as == string::npos) throw ParserException("Expected AS in CREATE MACRO");
+        auto start = SkipWhitespaceAndComments(sql, as + 2);
+        bool table = ConsumeKeyword(sql, start, "TABLE");
+        auto body = (table ? "" : "SELECT ") + sql.substr(start);
+        auto wrapper = "SELECT * FROM system.main.query('" + EscapeSqlStringLiteral(body) + "')";
+        Parser parser(*CurrentNativeYardstickParserOptions());
+        parser.ParseQuery(sql.substr(0, start) + (table ? " " + wrapper : "(" + wrapper + ")"));
+        target.macros = std::move(parser.statements[0]->Cast<CreateStatement>().info->Cast<CreateMacroInfo>().macros);
+    } else {
+        // Parameter references must remain expressions for substitution.
+        if (StringUtil::Contains(create.ToString(), "__yardstick_at")) {
+            throw BinderException("An AT modifier in a parameterized or overloaded macro requires a separate view");
+        }
+        target.macros = std::move(macros);
+    }
+}
+#endif
 
 static idx_t SkipSqlWhitespace(const string &sql, idx_t i) {
     while (i < sql.size() && std::isspace(static_cast<unsigned char>(sql[i]))) {
@@ -1314,7 +1417,7 @@ static string BindExpandedBatchSelectAliases(const string &sql) {
     auto query = (*select)->ToString();
     if (!yardstick_requires_select_alias_binding(query.c_str())) return sql;
     Parser scoped(YardstickParserOptions());
-    scoped.ParseQuery("SELECT * FROM yardstick_scoped('" + EscapeSqlStringLiteral(query) + "')");
+    scoped.ParseQuery("SELECT * FROM system.main.yardstick_scoped('" + EscapeSqlStringLiteral(query) + "')");
     *select = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(scoped.statements[0]));
     return statement.ToString();
 }
@@ -1636,9 +1739,33 @@ ParserExtensionParseResult yardstick_parse(ParserExtensionInfo *, const string &
 // PARSER OVERRIDE: intercepts ALL queries before DuckDB's native parser
 //=============================================================================
 
+#if YARDSTICK_GRAMMAR_EXTENSION
+// Give every '?' the identifier assigned by DuckDB, including in scalar
+// subqueries and AT modifiers. Re-rendering the whole AST loses measure syntax.
+static bool NumberNativeParameters(string &body, SQLStatement &statement, idx_t offset) {
+    std::map<idx_t, pair<idx_t, string>, std::greater<idx_t>> slots;
+    std::function<void(unique_ptr<ParsedExpression> &)> visit = [&](unique_ptr<ParsedExpression> &expr) {
+        if (expr->GetExpressionClass() == ExpressionClass::PARAMETER) {
+            auto location = expr->GetQueryLocation();
+            if (!location.IsValid() || location.Start() < offset || location.End() > offset + body.size()) return;
+            auto start = location.Start() - offset;
+            if (body[start] == '?') slots[start] = {location.End() - location.Start(), expr->ToString()};
+        } else if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+            auto &subquery = expr->Cast<SubqueryExpression>();
+            ParsedExpressionIterator::EnumerateQueryNodeChildren(*subquery.SubqueryMutable()->node, visit);
+        }
+        ParsedExpressionIterator::EnumerateChildren(*expr, visit);
+    };
+    if (!EnumerateNativeStatementExpressions(statement, visit)) return false;
+    for (auto &slot : slots) body.replace(slot.first, slot.second.first, slot.second.second);
+    return true;
+}
+#endif
+
 static unique_ptr<YardstickDefinitionStatement> MakeDefinitionStatement(
-    const string &sql, const ParserOptions &options, bool initialize = false, const SQLStatement *parsed = nullptr) {
-    auto data = make_uniq<YardstickDefinitionParseData>(sql, options, initialize);
+    const string &sql, const ParserOptions &options, SQLStatement *parsed = nullptr,
+    idx_t offset = 0) {
+    auto data = make_uniq<YardstickDefinitionParseData>(sql, options);
     auto &body = data->sql;
     auto statement = make_uniq<YardstickDefinitionStatement>(YardstickParserExtension(), std::move(data));
     unique_ptr<SQLStatement> syntax_statement;
@@ -1651,7 +1778,7 @@ static unique_ptr<YardstickDefinitionStatement> MakeDefinitionStatement(
         try {
             Parser syntax(syntax_options);
 #if YARDSTICK_GRAMMAR_EXTENSION
-            if (!ParseNativeYardstickQuery(sql, syntax))
+            if (!ParseNativeDefinitionSources(sql, syntax))
 #endif
             {
                 syntax.ParseQuery(sql);
@@ -1673,11 +1800,22 @@ static unique_ptr<YardstickDefinitionStatement> MakeDefinitionStatement(
     // Lowering can copy a filter into multiple subqueries. Give each
     // anonymous parameter its original number before expansion.
     if (!statement->named_param_map.empty() && sql.find('?') != string::npos) {
+#if YARDSTICK_GRAMMAR_EXTENSION
+        if (offset != DConstants::INVALID_INDEX && NumberNativeParameters(body, *parsed, offset)) return statement;
+#endif
         idx_t start = 0, number = 0;
         body.clear();
         for (auto &token : Parser::Tokenize(sql)) {
-            if (token.type != SimplifiedTokenType::SIMPLIFIED_TOKEN_OPERATOR || sql[token.start] != '?') continue;
-            if (token.start + 1 < sql.size() && std::isdigit(static_cast<unsigned char>(sql[token.start + 1]))) continue;
+            if (token.type != SimplifiedTokenType::SIMPLIFIED_TOKEN_OPERATOR) continue;
+            if (sql[token.start] != '?' && sql[token.start] != '$') continue;
+            // DuckDB numbers the next '?' after the highest positional
+            // parameter already encountered, including repeated $n and ?n.
+            if (token.start + 1 < sql.size() && std::isdigit(static_cast<unsigned char>(sql[token.start + 1]))) {
+                auto slot = std::stoull(sql.substr(token.start + 1));
+                number = MaxValue<idx_t>(number, slot);
+                continue;
+            }
+            if (sql[token.start] != '?') continue;
             body.append(sql, start, token.start - start);
             body += "$" + std::to_string(++number);
             start = token.start + 1;
@@ -1719,8 +1857,8 @@ static string PrepareCompatibilityProbe(const string &sql, idx_t as_pos) {
 
 // Rebinding already expanded SQL would retain the old measure expression
 // after replacement, rollback, a TEMP shadow or a change of definition store.
-static unique_ptr<SQLStatement> PrepareDefinitionStatement(ClientContext &context, const string &sql,
-                                                          const ParserOptions &options) {
+static BoundStatement BindDefinitionPrepare(ClientContext &context, Binder &parent, const string &sql,
+                                             const ParserOptions &options) {
     auto as_pos = FindTopLevelKeyword(sql, "AS");
     if (as_pos == string::npos) throw ParserException("Expected AS in PREPARE");
     // DuckDB's PREPARE grammar decides which statements are preparable.
@@ -1731,9 +1869,10 @@ static unique_ptr<SQLStatement> PrepareDefinitionStatement(ClientContext &contex
 #endif
     syntax_options.extensions = nullptr;
     Parser parser(syntax_options);
+    bool compatibility_probe = false;
     try {
 #if YARDSTICK_GRAMMAR_EXTENSION
-        if (!ParseNativeYardstickQuery(sql, parser))
+        if (!ParseNativeDefinitionSources(sql, parser))
 #endif
         {
             parser.ParseQuery(sql);
@@ -1742,6 +1881,7 @@ static unique_ptr<SQLStatement> PrepareDefinitionStatement(ClientContext &contex
         if (ErrorData(error).Type() != ExceptionType::PARSER) throw;
         auto probe = PrepareCompatibilityProbe(sql, as_pos);
         if (probe.empty()) throw;
+        compatibility_probe = true;
         parser.statements.clear();
         parser.ParseQuery(probe);
     }
@@ -1749,29 +1889,22 @@ static unique_ptr<SQLStatement> PrepareDefinitionStatement(ClientContext &contex
         throw ParserException("Expected a single PREPARE statement");
     }
     auto &prepare = parser.statements[0]->Cast<PrepareStatement>();
-    // Leave ordinary SELECTs to DuckDB. A table-function wrapper would
-    // deduplicate their output names, even for unrelated native tables.
-    if (prepare.statement->type == StatementType::SELECT_STATEMENT &&
-        !NeedsYardstickBinding(context, sql.substr(as_pos + 2), syntax_options)) {
-        return std::move(parser.statements[0]);
+    auto binder = Binder::CreateBinder(context, &parent);
+    auto deferred = MakeDefinitionStatement(sql.substr(as_pos + 2), options, prepare.statement.get(),
+                                            compatibility_probe ? DConstants::INVALID_INDEX : as_pos + 2);
+    // Preserve DuckDB's duplicate result names and deferred parameter typing
+    // whenever the parsed statement has no semantic inputs.
+    if (!compatibility_probe && !NeedsYardstickBinding(context, *prepare.statement)) {
+        auto bound = binder->Bind(*parser.statements[0]);
+        // Keep the original native plan. On catalog invalidation the same
+        // name can denote a new measure view, even the session's first one.
+        bound.plan->Cast<LogicalPrepare>().prepared->unbound_statement = std::move(deferred);
+        return bound;
     }
-    auto deferred = MakeDefinitionStatement(sql.substr(as_pos + 2), options, false, prepare.statement.get());
-    if (prepare.statement->type == StatementType::SELECT_STATEMENT && !deferred->named_param_map.empty()) {
-        // DuckDB defers unresolved parameter types only in its normal binder,
-        // before calling operator extensions. Use the existing bind-replace
-        // path so expressions such as "? % 2" can wait for EXECUTE.
-        auto &body = static_cast<YardstickDefinitionParseData &>(*deferred->parse_data);
-        Parser wrapper(YardstickBuiltinParserOptions());
-        wrapper.ParseQuery(WrapYardstickSelect(body.sql));
-        prepare.statement = std::move(wrapper.statements[0]);
-        prepare.statement->named_param_map = std::move(deferred->named_param_map);
-#if YARDSTICK_GRAMMAR_EXTENSION
-        prepare.statement->has_anonymous_parameters = deferred->has_anonymous_parameters;
-#endif
-    } else {
-        prepare.statement = std::move(deferred);
-    }
-    return std::move(parser.statements[0]);
+    auto &body = static_cast<YardstickDefinitionParseData &>(*deferred->parse_data);
+    body.initial_parameter_bind = !deferred->named_param_map.empty();
+    prepare.statement = std::move(deferred);
+    return binder->Bind(*parser.statements[0]);
 }
 
 
@@ -1855,7 +1988,8 @@ static vector<unique_ptr<SQLStatement>> DeferMeasureColumnListBatch(string &quer
         bool create_view = StartsWithCreateViewStatement(sql);
         // Even in autocommit a later statement in the batch may never run.
         // Retain the raw query until its own transaction starts.
-        requires_binding |= create_view || StartsWithDropViewStatement(sql) || yardstick_has_as_measure(sql.c_str()) ||
+        requires_binding |= create_view || ConsumeKeyword(sql, prefix, "PREPARE") ||
+                            StartsWithDropViewStatement(sql) || yardstick_has_as_measure(sql.c_str()) ||
                             HasCatalogReference(sql) || yardstick_has_aggregate(sql.c_str()) ||
                             RequiresNativeMeasurePivotBinding(sql);
         auto name = BatchTemporaryMeasureName(sql);
@@ -1913,7 +2047,7 @@ static vector<unique_ptr<SQLStatement>> DeferMeasureColumnListBatch(string &quer
                    parser.statements[0]->type == StatementType::SELECT_STATEMENT && !temporary_batch &&
                    yardstick_has_aggregate(sql.c_str())) {
             Parser wrapper_parser(options);
-            wrapper_parser.ParseQuery("SELECT * FROM yardstick_scoped('" + EscapeSqlStringLiteral(sql) + "')");
+            wrapper_parser.ParseQuery("SELECT * FROM system.main.yardstick_scoped('" + EscapeSqlStringLiteral(sql) + "')");
             auto statement = std::move(wrapper_parser.statements[0]);
             statement->named_param_map = parser.statements[0]->named_param_map;
             statement->has_anonymous_parameters = parser.statements[0]->has_anonymous_parameters;
@@ -1921,7 +2055,7 @@ static vector<unique_ptr<SQLStatement>> DeferMeasureColumnListBatch(string &quer
         } else {
             auto data = make_uniq<YardstickDeferredParseData>(sql, options, temporary_batch);
             if (temporary_batch) batch_statements.push_back(data.get());
-            auto statement = make_uniq<ExtensionStatement>(YardstickParserExtension(),
+            auto statement = make_uniq<YardstickDefinitionStatement>(YardstickParserExtension(),
                 std::move(data));
             if (parser.statements.size() == 1) {
                 statement->named_param_map = parser.statements[0]->named_param_map;
@@ -1938,8 +2072,7 @@ static vector<unique_ptr<SQLStatement>> DeferMeasureColumnListBatch(string &quer
 ParserOverrideResult yardstick_parser_override(ParserExtensionInfo *info,
                                                 const std::string &query,
                                                 ParserOptions &options) {
-    const bool route_definitions = RouteYardstickDefinitionStatements(query, options);
-    bool defer_binding = route_definitions;
+    bool defer_binding = RouteYardstickDefinitionStatements(query, options);
 #if !YARDSTICK_GRAMMAR_EXTENSION
     if (!YardstickDefinitionParsingBypassed()) {
         string body;
@@ -1997,14 +2130,7 @@ ParserOverrideResult yardstick_parser_override(ParserExtensionInfo *info,
                 if (temporary_batch) last_temporary = data.get();
                 statement->parse_data = std::move(data);
             }
-            if (route_definitions && StartsWithCreateViewStatement(sql) && !IsTemporaryCreateViewStatement(sql)) {
-                auto multi = make_uniq<MultiStatement>();
-                multi->statements.push_back(MakeDefinitionStatement(sql, options, true));
-                multi->statements.push_back(std::move(statement));
-                statements.push_back(std::move(multi));
-            } else {
-                statements.push_back(std::move(statement));
-            }
+            statements.push_back(std::move(statement));
         }
         if (last_temporary) last_temporary->completes_temporary_batch = true;
         return ParserOverrideResult(std::move(statements));
@@ -2300,7 +2426,7 @@ public:
 
 static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binder &parent,
                                                     const YardstickDeferredParseData &data, bool plan_only = false) {
-    NativeYardstickBindScope bind_scope(context);
+    NativeYardstickBindScope bind_scope(context, &parent);
     NativeYardstickParseScope parse_scope(nullptr, data.options);
     auto state = context.registered_state->GetOrCreate<DeferredMeasureCatalogState>("yardstick_deferred_catalog");
     state->EnterTemporaryBatch(context, data);
@@ -2308,9 +2434,7 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
     // saved body must instead use the namespace in force at EXECUTE.
     auto pos = SkipWhitespaceAndComments(data.sql, 0);
     if (ConsumeKeyword(data.sql, pos, "PREPARE")) {
-        auto prepare = PrepareDefinitionStatement(context, data.sql, data.options);
-        auto binder = Binder::CreateBinder(context, &parent);
-        return binder->Bind(*prepare);
+        return BindDefinitionPrepare(context, parent, data.sql, data.options);
     }
     NativeCatalogBinding catalog(context);
     string sql = data.sql;
@@ -2319,9 +2443,18 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
         sql = std::move(semantic_stripped);
     }
     try {
-        sql = RewriteNativeMeasurePivots(sql);
         Parser original_parser(*CurrentNativeYardstickParserOptions());
         ParseNativeYardstickQuery(sql, original_parser);
+        if (original_parser.statements.size() == 1) {
+            parse_scope.CaptureMacroParameters(*original_parser.statements[0]);
+        }
+        if (original_parser.statements.size() == 1 &&
+            !(data.temporary_batch && IsTemporaryCreateViewStatement(sql)) &&
+            !NeedsYardstickBinding(context, *original_parser.statements[0])) {
+            auto binder = Binder::CreateBinder(context, &parent);
+            return binder->Bind(*original_parser.statements[0]);
+        }
+        sql = RewriteNativeMeasurePivots(sql);
         bool explain_only = original_parser.statements.size() == 1 &&
                             original_parser.statements[0]->type == StatementType::EXPLAIN_STATEMENT &&
                             original_parser.statements[0]->Cast<ExplainStatement>().explain_type !=
@@ -2338,31 +2471,55 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
                     // body before Yardstick probes stars or changes metadata.
                     // Use the public binder API, including on Windows.
                     auto probe = original_parser.statements[0]->Copy();
+                    // When the target does not exist the binder would also
+                    // fold table function arguments in the unlowered body.
+                    // This probe needs only the destination, never its rows.
+                    auto &probe_view = probe->Cast<CreateStatement>().info->Cast<CreateViewInfo>();
+                    auto body = std::move(probe_view.query->node);
+                    auto placeholder = make_uniq<SelectNode>();
+                    placeholder->from_table = make_uniq<EmptyTableRef>();
+                    placeholder->select_list.push_back(ConstantExpression::FromValue(Value()));
+                    probe_view.query->node = std::move(placeholder);
                     auto binder = Binder::CreateBinder(context, &parent);
                     try {
                         auto bound = binder->Bind(*probe);
                         if (bound.plan->type == LogicalOperatorType::LOGICAL_CREATE_VIEW &&
                             bound.plan->Cast<LogicalCreate>().info->Cast<CreateViewInfo>().binding_mode ==
                                 CreateViewBindingMode::SKIP_BINDING) {
+                            bound.plan->Cast<LogicalCreate>().info->Cast<CreateViewInfo>().query->node = std::move(body);
                             return bound;
                         }
                     } catch (const Exception &) {
-                        // An unignored body still contains measure markers.
-                        // Its authoritative binding follows semantic lowering.
+                        // The placeholder may not match the view's header.
+                        // Bind the real body after semantic lowering.
                     }
                 }
             }
         }
+        // Capture sources for forwarding and consuming views too. DuckDB's
+        // binder later removes the target's own catalog from saved names.
+        const bool view_declaration = StartsWithCreateViewStatement(sql);
+        if (view_declaration) {
+            sql = QualifyNativeMeasureSources(context, NormalizeNativeMeasureShorthand(ExpandStaticQuerySources(sql)),
+                                              data.options);
+        }
+        bool inline_measures;
+        auto lowered_inline = LowerNativeMeasureStatement(sql, &inline_measures);
+        string declaration;
+        if (inline_measures && view_declaration) declaration = sql;
+        auto view_sql = view_declaration ? sql : string();
+        sql = std::move(lowered_inline);
         std::unique_ptr<YardstickCreateViewInfo, decltype(&yardstick_free_create_view_info)> native(
             FindNativeYardstickMeasures(sql.c_str()), yardstick_free_create_view_info);
         if (native && native->error) {
             throw BinderException(native->error);
         }
         string measure_name;
+        string consumed_query;
         if ((native && native->is_measure_view) ||
             (!native && StartsWithCreateViewStatement(sql) && yardstick_has_as_measure(sql.c_str()))) {
-            auto qualified = QualifyNativeMeasureSources(context, sql, data.options);
-            auto lowered = yardstick_process_create_view(qualified.c_str());
+            if (native && native->inherited_query_sql && declaration.empty()) declaration = sql;
+            auto lowered = yardstick_process_create_view(sql.c_str());
             string error = lowered.error ? lowered.error : "";
             if (lowered.view_name) measure_name = lowered.view_name;
             if (lowered.clean_sql) sql = lowered.clean_sql;
@@ -2373,13 +2530,18 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
             }
         } else {
             if (!plan_only && temporary_create && native && native->view_name) {
-                state->BeginTemporaryCreate(context, native->view_name, false);
+                // Inline lowering can turn a batch measure declaration into a
+                // plain projection. Use the original DDL for its lifetime,
+                // just as ValidateTemporaryBatch did before binding.
+                state->BeginTemporaryCreate(context, native->view_name,
+                                            inline_measures && !BatchTemporaryMeasureName(data.sql).empty());
             }
             if (yardstick_has_aggregate(sql.c_str())) {
                 auto expanded = yardstick_expand_aggregate(sql.c_str());
                 string error = expanded.error ? expanded.error : "";
                 string warnings = AggregateWarnings(expanded);
                 if (expanded.had_aggregate && expanded.expanded_sql) {
+                    if (view_declaration) consumed_query = view_sql;
                     sql = expanded.expanded_sql;
                 }
                 yardstick_free_aggregate_result(expanded);
@@ -2399,10 +2561,53 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
             throw BinderException("Deferred Yardstick binding requires one statement");
         }
         QualifyPermanentViewReferences(context, *parser.statements[0]);
+        string projection;
+        if (native && native->view_name && measure_name.empty() &&
+            parser.statements[0]->type == StatementType::CREATE_STATEMENT && (inline_measures || HasCatalogReference(sql))) {
+            auto &view = parser.statements[0]->Cast<CreateStatement>().info->Cast<CreateViewInfo>();
+            auto statement = make_uniq<SelectStatement>();
+            statement->node = view.query->node->Copy();
+            SubqueryRef relation(std::move(statement));
+            relation.column_name_alias = view.aliases;
+            auto source = ProjectedMeasureSource(relation);
+            if (!source.empty()) measure_name = native->view_name;
+            if (!source.empty() && inline_measures) {
+                std::unique_ptr<void, decltype(&yardstick_free_measure_view_snapshot)> snapshot(
+                    yardstick_snapshot_measure_view(source.c_str()), yardstick_free_measure_view_snapshot);
+                yardstick_import_measure_view(measure_name.c_str(), snapshot.get());
+            } else {
+                projection = source;
+            }
+        }
+        if (!consumed_query.empty()) {
+            // The lowered SELECT contains today's input formulas. Keep the
+            // original semantic body in DuckDB's view so even a prepared
+            // consumer resolves replacements under its current transaction.
+            if (!measure_name.empty()) declaration = consumed_query;
+            auto as_pos = FindTopLevelKeyword(consumed_query, "AS");
+            if (as_pos == string::npos) throw ParserException("Expected AS in CREATE VIEW");
+            Parser scoped(YardstickParserOptions());
+            // The declaration already reported its warnings. The second
+            // argument carries the (empty) set still owed to the reader.
+            scoped.ParseQuery("SELECT * FROM system.main.yardstick('" + EscapeSqlStringLiteral(consumed_query.substr(as_pos + 2)) +
+                              "', '')");
+            auto &view = parser.statements[0]->Cast<CreateStatement>().info->Cast<CreateViewInfo>();
+            view.query = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(scoped.statements[0]));
+        }
         if (!plan_only) state->TrackBatchRename(context, *parser.statements[0]);
         auto binder = Binder::CreateBinder(context, &parent);
+        // Keep the exact qualified projection for independent lineage walks.
+        // Re-resolving a stripped name against the caller can change databases.
+        auto saved = !projection.empty() && declaration.empty() ? parser.statements[0]->Copy() : nullptr;
         auto bound = binder->Bind(*parser.statements[0]);
-        if (!measure_name.empty()) AttachMeasureDefinition(bound, measure_name);
+        if (original_parser.statements.size() == 1 && sql != data.sql) {
+            RetainSemanticMacro(bound, *original_parser.statements[0], data.sql);
+        }
+        if (saved && bound.plan->type == LogicalOperatorType::LOGICAL_CREATE_VIEW) {
+            auto &view = bound.plan->Cast<LogicalCreate>().info->Cast<CreateViewInfo>();
+            view.query = std::move(saved->Cast<CreateStatement>().info->Cast<CreateViewInfo>().query);
+        }
+        if (!measure_name.empty()) AttachMeasureDefinition(bound, measure_name, projection, declaration);
         return bound;
     } catch (...) {
         if (data.temporary_batch) state->RestoreTemporaryBatch();
@@ -2413,15 +2618,24 @@ static BoundStatement BindDeferredMeasureStatement(ClientContext &context, Binde
 static unique_ptr<TableRef> DeferredMeasureSelectBindReplace(ClientContext &context, TableFunctionBindInput &input) {
     if (input.binder) input.binder->GetStatementProperties().always_require_rebind = true;
     auto &info = input.info->Cast<DeferredMeasureFunctionInfo>();
+    NativeYardstickBindScope bind_scope(context, input.binder.get());
+    // StoredQueryBindReplace reports precomputed warnings before entering
+    // this callback. Only a one-argument query still needs to emit them.
+    bool report_warnings = input.inputs.size() == 1;
     if (YardstickDefinitionStoreConfigured(context)) {
         return YardstickDefinitionQueryRef(context, input.inputs[0].GetValue<string>(),
-                                           YardstickContextParserOptions(context), info.parser_info.get());
+                                           YardstickContextParserOptions(context), info.parser_info.get(), report_warnings);
     }
-    NativeYardstickBindScope bind_scope(context);
     NativeYardstickParseScope parse_scope(info.parser_info.get(), YardstickContextParserOptions(context));
     NativeCatalogBinding catalog(context);
     string sql = input.inputs[0].GetValue<string>();
-    sql = RewriteNativeMeasurePivots(sql);
+    Parser ordinary(*CurrentNativeYardstickParserOptions());
+    if (ParseNativeYardstickQuery(sql, ordinary) && ordinary.statements.size() == 1 &&
+        ordinary.statements[0]->type == StatementType::SELECT_STATEMENT &&
+        !NeedsYardstickBinding(context, *ordinary.statements[0])) {
+        return make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(std::move(ordinary.statements[0])));
+    }
+    sql = LowerNativeMeasureStatement(RewriteNativeMeasurePivots(sql));
     if (yardstick_has_aggregate(sql.c_str())) {
         auto expanded = yardstick_expand_aggregate(sql.c_str());
         string error = expanded.error ? expanded.error : "";
@@ -2433,7 +2647,7 @@ static unique_ptr<TableRef> DeferredMeasureSelectBindReplace(ClientContext &cont
         if (!error.empty()) {
             throw BinderException(error);
         }
-        HandleAggregateWarnings(context, warnings);
+        if (report_warnings) HandleAggregateWarnings(context, warnings);
     }
     if (auto *rewritten = yardstick_inline_order_by_subquery_aliases(sql.c_str())) {
         sql = rewritten;
@@ -2455,7 +2669,7 @@ static unique_ptr<TableRef> DeferredMeasureSelectBindReplace(ClientContext &cont
 #if !YARDSTICK_GRAMMAR_EXTENSION
 // DuckDB 1.5 cannot parse AT modifiers before expansion. Prime the scoped
 // namespace for those queries and for nested sources missed by its SELECT API.
-static void ImportLegacyMeasureSources(const string &sql) {
+void ImportLegacyMeasureSources(const string &sql) {
     for (auto &token : Parser::Tokenize(sql)) {
         if (token.type != SimplifiedTokenType::SIMPLIFIED_TOKEN_KEYWORD) continue;
         size_t pos = token.start;
@@ -2525,6 +2739,10 @@ BoundStatement BindYardstickUnstoredStatement(ClientContext &context, Binder &pa
 ParserExtensionPlanResult yardstick_plan(ParserExtensionInfo *,
                                           ClientContext &context,
                                           unique_ptr<ParserExtensionParseData> parse_data) {
+    // DuckDB catches unresolved parameter types here, before dispatching
+    // operator extensions. Delay semantic probes as well as the final bind.
+    auto definition = dynamic_cast<YardstickDefinitionParseData *>(parse_data.get());
+    if (definition && definition->initial_parameter_bind) throw ParameterNotResolvedException();
     auto state = make_shared_ptr<YardstickState>(std::move(parse_data));
     context.registered_state->Remove("yardstick");
     context.registered_state->Insert("yardstick", state);
@@ -2582,9 +2800,7 @@ BoundStatement yardstick_bind(ClientContext &context, Binder &binder,
 #if YARDSTICK_GRAMMAR_EXTENSION
                         NativeYardstickParseScope parse_scope(parser_info, deferred->options);
 #endif
-                        auto prepare = PrepareDefinitionStatement(context, deferred->sql, deferred->options);
-                        auto child = Binder::CreateBinder(context, &binder);
-                        return child->Bind(*prepare);
+                        return BindDefinitionPrepare(context, binder, deferred->sql, deferred->options);
                     }
                     return BindYardstickDefinitionStatement(context, binder,
                         YardstickDefinitionParseData(deferred->sql, deferred->options), parser_info);
@@ -2752,6 +2968,9 @@ static void PruneUnusedMeasureGrouping(LogicalOperator &op) {
 
 static void LoadInternal(ExtensionLoader &loader) {
     RegisterYardstickAggregateStateFunctions(loader);
+#if YARDSTICK_GRAMMAR_EXTENSION
+    RegisterYardstickCurrentDomain(loader);
+#endif
     // Initialize parser FFI function pointers before registering query entry points.
     yardstick_init_parser_ffi(
         yardstick_find_aggregates,
@@ -2770,7 +2989,8 @@ static void LoadInternal(ExtensionLoader &loader) {
         yardstick_expand_aggregate_call,
         yardstick_find_current_references,
         yardstick_free_current_reference_list,
-        yardstick_current_where_is_single_valued,
+        yardstick_current_choices,
+        yardstick_current_domain,
         yardstick_expressions_equal,
         yardstick_find_query_scopes,
         yardstick_free_query_scopes,

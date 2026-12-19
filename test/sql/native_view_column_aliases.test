@@ -28,6 +28,14 @@ SELECT fiscal_year, AGGREGATE(total) FROM native_column_full;
 2022	150.0
 2023	225.0
 
+# The visibility predicate correlates on the renamed output, even when the
+# input column and the original measure have different names.
+query R
+SELECT AGGREGATE(total) FROM native_column_full AS "Sales view"
+JOIN (VALUES (2022), (2022)) approved(fiscal_year) USING(fiscal_year);
+----
+150
+
 # A failed non-star replacement must preserve the engine view and its metadata.
 statement ok
 SET allow_parser_override_extension='strict';

@@ -219,29 +219,33 @@ SELECT year, revenue FROM native_decl_shadow_remaining;
 2022	1500.0
 2023	2250.0
 
-# A declaration in another SELECT scope cannot be registered as a measure of
-# the outer view, even when another declaration is at the root projection.
-# Strict override exposes the extension diagnostic; fallback reports DuckDB's
-# subsequent parse error for the same rejected statement.
+# A scalar subquery evaluates its own declaration. A projected CTE preserves
+# the measure for its consumer, even after the CREATE statement finishes.
 statement ok
 SET allow_parser_override_extension='strict';
 
-statement error
-CREATE OR REPLACE VIEW native_decl_bad_nested AS
+statement ok
+CREATE OR REPLACE VIEW native_decl_scalar AS
 SELECT (SELECT SUM(amount) AS MEASURE hidden FROM native_decl_sales) AS value,
        SUM(amount) AS MEASURE revenue
 FROM native_decl_sales;
-----
-AS MEASURE declarations must be in the top-level CREATE VIEW projection
 
-statement error
-CREATE OR REPLACE VIEW native_decl_bad_cte AS
+query II
+SELECT value, AGGREGATE(revenue) FROM native_decl_scalar GROUP BY value;
+----
+375	375
+
+statement ok
+CREATE OR REPLACE VIEW native_decl_cte AS
 WITH inner_values AS (
     SELECT SUM(amount) AS MEASURE hidden FROM native_decl_sales
 )
 SELECT * FROM inner_values;
+
+query I
+SELECT AGGREGATE(hidden) FROM native_decl_cte;
 ----
-AS MEASURE declarations must be in the top-level CREATE VIEW projection
+375
 
 statement ok
 SET allow_parser_override_extension='fallback';

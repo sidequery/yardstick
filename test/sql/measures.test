@@ -2277,7 +2277,7 @@ LEFT JOIN fanout_orders o ON c.cust_id = o.cust_id;
 # Alice: 2 tags * 3 orders = 6 joined rows
 # Bob:   1 tag  * 1 order  = 1 joined row
 # Carol: 1 tag  * 2 orders = 2 joined rows
-# Total: 9 joined rows, but cust_count measure must still be 4.
+# The 9 joined rows represent 3 visible customers and exclude Dave.
 
 statement ok
 CREATE TABLE fanout_cust_tags (cust_id INT, tag_id INT);
@@ -2288,17 +2288,16 @@ INSERT INTO fanout_cust_tags VALUES
     (2, 2),
     (3, 1);
 
-query I
-SEMANTIC SELECT AGGREGATE(cust_count)
+query II
+SEMANTIC SELECT AGGREGATE(cust_count), cust_count
 FROM fanout_customers_v c
 JOIN fanout_cust_tags ct ON c.cust_id = ct.cust_id
 JOIN fanout_orders o ON c.cust_id = o.cust_id;
 ----
-4
+3	4
 
 # -- Test 8: MIN/MAX measures immune to fan-out --
-# Add a customer with the global min age who has no orders.
-# If the measure incorrectly evaluates over joined rows only, MIN changes.
+# The youngest and oldest people have no tasks.
 
 statement ok
 CREATE TABLE fanout_minmax_people (id INT, age INT);
@@ -2317,15 +2316,14 @@ CREATE VIEW fanout_minmax_v AS
 SELECT *, MIN(age) AS MEASURE youngest, MAX(age) AS MEASURE oldest
 FROM fanout_minmax_people;
 
-# Correct: MIN=15 (id=4, unmatched), MAX=50 (id=5, unmatched)
-# Joined-only (wrong): MIN=25, MAX=35
+# AGGREGATE sees only matched people. Bare references retain the full range.
 
-query II
-SEMANTIC SELECT AGGREGATE(youngest), AGGREGATE(oldest)
+query IIII
+SEMANTIC SELECT AGGREGATE(youngest), AGGREGATE(oldest), youngest, oldest
 FROM fanout_minmax_v p
 JOIN fanout_minmax_tasks t ON p.id = t.id;
 ----
-15	50
+25	35	15	50
 
 # -- Test 9: non-additive (ratio) measure immune to fan-out --
 # A ratio measure cannot be re-aggregated by summing. The measure must
@@ -2367,7 +2365,6 @@ JOIN fanout_product_regions pr ON p.product = pr.product;
 
 # -- Test 10: COUNT DISTINCT measure immune to fan-out --
 # Add an order with a unique product from a customer not in the join target.
-# If the measure evaluates over joined rows only, that product is lost.
 
 statement ok
 CREATE TABLE fanout_cd_orders (order_id INT, cust_id INT, product TEXT);
@@ -2389,19 +2386,18 @@ CREATE VIEW fanout_cd_orders_v AS
 SELECT *, COUNT(DISTINCT product) AS MEASURE distinct_products
 FROM fanout_cd_orders;
 
-# Correct: 3 distinct products (Widget, Gadget, Thingamajig)
-# Joined-only (wrong): 2 (Widget, Gadget -- cust_id=99 has no match)
+# Only the bare measure includes Thingamajig, whose customer has no match.
 
-query I
-SEMANTIC SELECT AGGREGATE(distinct_products)
+query II
+SEMANTIC SELECT AGGREGATE(distinct_products), distinct_products
 FROM fanout_cd_orders_v o
 JOIN fanout_cd_custs c ON o.cust_id = c.cust_id;
 ----
-3
+2	3
 
 # -- Test 11: STDDEV_SAMP measure immune to fan-out --
 # Fanned-out stddev of (30,30,30,25,40,40) = 6.1237
-# Correct stddev of (25,30,35,40) = 6.4550 (includes Dave)
+# Visible stddev of (25,30,40) = 7.6376
 
 statement ok
 CREATE VIEW fanout_customers_stats_v AS
@@ -2415,10 +2411,10 @@ SEMANTIC SELECT AGGREGATE(age_stddev), AGGREGATE(age_variance)
 FROM fanout_customers_stats_v c
 JOIN fanout_orders o ON c.cust_id = o.cust_id;
 ----
-6.454972243679028	41.666666666666664
+7.637626158259733	58.33333333333333
 
 # -- Test 12: MEDIAN measure immune to fan-out --
-# Fanned-out median of (25,30,30,30,40,40) = 30.0
+# Fanned-out median of (25,30,30,30,35,40,40) = 30.0
 # Correct median of (25,30,35,40) = 32.5 (includes Dave)
 
 statement ok
@@ -2429,13 +2425,13 @@ FROM fanout_customers;
 query R
 SEMANTIC SELECT AGGREGATE(median_age)
 FROM fanout_customers_median_v c
-JOIN fanout_orders o ON c.cust_id = o.cust_id;
+LEFT JOIN fanout_orders o ON c.cust_id = o.cust_id;
 ----
 32.5
 
 # -- Test 13: STRING_AGG measure immune to fan-out --
 # Fanned-out: Alice,Alice,Alice,Bob,Carol,Carol
-# Correct: Alice,Bob,Carol,Dave
+# Correct: Alice,Bob,Carol
 
 statement ok
 CREATE VIEW fanout_customers_str_v AS
@@ -2447,7 +2443,7 @@ SEMANTIC SELECT AGGREGATE(all_names)
 FROM fanout_customers_str_v c
 JOIN fanout_orders o ON c.cust_id = o.cust_id;
 ----
-Alice,Bob,Carol,Dave
+Alice,Bob,Carol
 
 # -- Test 14: MODE measure immune to fan-out --
 # Base data: (10, 20, 20, 30) -> mode=20 (20 appears twice)
@@ -2480,7 +2476,7 @@ JOIN fanout_mode_orders ao ON a.id = ao.id;
 
 # -- Test 15: PRODUCT measure immune to fan-out --
 # Fanned-out product of (30^3 * 25 * 40^2) = 1,080,000,000
-# Correct product of (25 * 30 * 35 * 40) = 1,050,000
+# Correct product of (25 * 30 * 40) = 30,000
 
 statement ok
 CREATE VIEW fanout_customers_prod_v AS
@@ -2492,10 +2488,10 @@ SEMANTIC SELECT AGGREGATE(age_product)
 FROM fanout_customers_prod_v c
 JOIN fanout_orders o ON c.cust_id = o.cust_id;
 ----
-1050000.0
+30000.0
 
 # -- Test 16: BIT_XOR measure immune to fan-out --
-# XOR is its own inverse: duplicates cancel. Fanned-out = 7, correct = 12.
+# XOR is its own inverse: duplicates cancel. Fanned-out = 7, correct = 47.
 
 statement ok
 CREATE VIEW fanout_customers_xor_v AS
@@ -2507,11 +2503,11 @@ SEMANTIC SELECT AGGREGATE(age_xor)
 FROM fanout_customers_xor_v c
 JOIN fanout_orders o ON c.cust_id = o.cust_id;
 ----
-12
+47
 
 # -- Test 17: KURTOSIS and SKEWNESS measures immune to fan-out --
 # Correct: kurtosis=-1.2, skewness=0.0 (symmetric uniform-like)
-# Fanned-out: kurtosis=-1.47, skewness=0.49 (right-skewed by Alice duplication)
+# LEFT JOIN keeps Dave, providing the fourth observation required for kurtosis.
 
 statement ok
 CREATE VIEW fanout_customers_moments_v AS
@@ -2523,12 +2519,12 @@ FROM fanout_customers;
 query RR
 SEMANTIC SELECT AGGREGATE(age_kurtosis), AGGREGATE(age_skewness)
 FROM fanout_customers_moments_v c
-JOIN fanout_orders o ON c.cust_id = o.cust_id;
+LEFT JOIN fanout_orders o ON c.cust_id = o.cust_id;
 ----
 -1.200000000000001	0.0
 
 # -- Test 18: ENTROPY measure immune to fan-out --
-# Correct: 2.0 (4 distinct values, uniform)
+# Correct: log2(3) (3 distinct values, uniform)
 # Fanned-out: 1.46 (duplicates reduce entropy)
 
 statement ok
@@ -2541,11 +2537,11 @@ SEMANTIC SELECT AGGREGATE(age_entropy)
 FROM fanout_customers_entropy_v c
 JOIN fanout_orders o ON c.cust_id = o.cust_id;
 ----
-2.0
+1.584962500721156
 
 # -- Test 19: LIST measure immune to fan-out --
 # Fanned-out: [25,30,30,30,40,40]
-# Correct: [25,30,35,40]
+# Correct: [25,30,40]
 
 statement ok
 CREATE VIEW fanout_customers_list_v AS
@@ -2557,7 +2553,7 @@ SEMANTIC SELECT AGGREGATE(age_list)
 FROM fanout_customers_list_v c
 JOIN fanout_orders o ON c.cust_id = o.cust_id;
 ----
-[25, 30, 35, 40]
+[25, 30, 40]
 
 # Global AT recomputation also collapses repeated LIST values without an
 # ordering aggregate around the scalar subquery (DuckDB 2.0 cannot bind MAX).
@@ -2576,9 +2572,7 @@ NULL
 
 # -- Test 20: BOOL_AND / BOOL_OR measures immune to fan-out --
 # Dave (cust_id=4) has no orders, so the join excludes him.
-# He is the only non-premium and the only trial user. Without fan-out
-# prevention (evaluating only joined rows), BOOL_AND would flip to true
-# and BOOL_OR would flip to false.
+# He is the only non-premium and the only trial user.
 
 statement ok
 CREATE TABLE fanout_flags (cust_id INT, is_premium BOOLEAN, is_trial BOOLEAN);
@@ -2597,15 +2591,12 @@ SELECT *,
     BOOL_OR(is_trial) AS MEASURE any_trial
 FROM fanout_flags;
 
-# Correct (all 4 rows): all_premium = false (Dave), any_trial = true (Dave)
-# Fanned-out (only joined 3): all_premium = true (WRONG), any_trial = false (WRONG)
-
-query TT
-SEMANTIC SELECT AGGREGATE(all_premium), AGGREGATE(any_trial)
+query TTTT
+SEMANTIC SELECT AGGREGATE(all_premium), AGGREGATE(any_trial), all_premium, any_trial
 FROM fanout_flags_v f
 JOIN fanout_orders o ON f.cust_id = o.cust_id;
 ----
-false	true
+true	false	false	true
 
 # =============================================================================
 # Test: JOIN with extra dimension from second table

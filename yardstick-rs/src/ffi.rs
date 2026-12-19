@@ -174,6 +174,108 @@ pub extern "C" fn yardstick_is_measure_column(
     })
 }
 
+/// The native lineage planner needs the defining projection as well as its row source.
+#[no_mangle]
+pub extern "C" fn yardstick_measure_query(key: *const c_char) -> *mut c_char {
+    let Ok(key) = (unsafe { CStr::from_ptr(key) }).to_str() else { return ptr::null_mut(); };
+    get_measure_view(key).map_or(ptr::null_mut(), |view| to_c_string(&view.base_query))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yardstick_current_intersection(left: *const c_char, right: *const c_char) -> *mut c_char {
+    let (Ok(left), Ok(right)) = (CStr::from_ptr(left).to_str(), CStr::from_ptr(right).to_str()) else {
+        return ptr::null_mut();
+    };
+    to_c_string(&crate::sql::measures::intersect_choices(left, right))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yardstick_current_singleton(domain: *const c_char) -> *mut c_char {
+    let Ok(domain) = CStr::from_ptr(domain).to_str() else { return ptr::null_mut(); };
+    to_c_string(&crate::sql::measures::singleton_choice(domain))
+}
+
+#[no_mangle]
+pub extern "C" fn yardstick_measure_formula(key: *const c_char, column: *const c_char) -> *mut c_char {
+    let Ok(key) = (unsafe { CStr::from_ptr(key) }).to_str() else { return ptr::null_mut(); };
+    let Ok(column) = (unsafe { CStr::from_ptr(column) }).to_str() else { return ptr::null_mut(); };
+    get_measure_view(key)
+        .and_then(|view| view.measures.into_iter().find(|m| m.column_name.eq_ignore_ascii_case(column)))
+        .map_or(ptr::null_mut(), |measure| to_c_string(&measure.expression))
+}
+
+#[no_mangle]
+pub extern "C" fn yardstick_projected_fact_id(key: *const c_char) -> *mut c_char {
+    let Ok(key) = (unsafe { CStr::from_ptr(key) }).to_str() else { return ptr::null_mut(); };
+    get_measure_view(key).and_then(|view| view.projected_fact_id)
+        .map_or(ptr::null_mut(), |id| to_c_string(&id))
+}
+
+/// Rename the columns of a direct legacy view without changing its input rows.
+/// Move every slot from the original metadata so swaps are simultaneous.
+#[no_mangle]
+pub unsafe extern "C" fn yardstick_alias_measure_view(
+    source: *const c_char, key: *const c_char, names: *const *const c_char,
+    aliases: *const *const c_char, count: usize,
+) {
+    let read = |s| CStr::from_ptr(s).to_string_lossy().into_owned();
+    let Some(mut view) = get_measure_view(&read(source)) else { return; };
+    let measures = std::mem::take(&mut view.measures);
+    let dimensions = std::mem::take(&mut view.dimension_exprs);
+    for i in 0..count {
+        let name = read(*names.add(i));
+        let alias = read(*aliases.add(i));
+        if let Some(measure) = measures.iter().find(|m| m.column_name.eq_ignore_ascii_case(&name)) {
+            let mut measure = measure.clone();
+            measure.column_name = alias;
+            view.measures.push(measure);
+        } else {
+            let expression = dimensions.get(&name.to_lowercase()).cloned()
+                .unwrap_or_else(|| format!("\"{}\"", name.replace('"', "\"\"")));
+            view.dimension_exprs.insert(alias.to_lowercase(), expression);
+        }
+    }
+    crate::sql::measures::import_measure_view(&read(key), view);
+}
+
+/// Import only the measures exposed by this projection. Its rows have already
+/// been restricted to original identities retained by all intervening queries.
+#[no_mangle]
+pub unsafe extern "C" fn yardstick_project_measure_view(
+    source: *const c_char, key: *const c_char, rows: *const c_char, projection: *const c_char,
+    names: *const *const c_char, expressions: *const *const c_char,
+    formulas: *const *const c_char, count: usize, fact_id: *const c_char, volatile_projection: bool,
+) {
+    let read = |s| CStr::from_ptr(s).to_string_lossy().into_owned();
+    let Some(mut view) = get_measure_view(&read(source)) else { return; };
+    let original = std::mem::take(&mut view.measures);
+    view.dimension_exprs.clear();
+    view.group_by_cols.clear();
+    for i in 0..count {
+        let name = read(*names.add(i));
+        let expr = read(*expressions.add(i));
+        if let Some(measure) = original.iter().find(|m| m.column_name.eq_ignore_ascii_case(&expr)) {
+            let mut measure = measure.clone();
+            measure.column_name = name;
+            if !(*formulas.add(i)).is_null() {
+                measure.expression = read(*formulas.add(i));
+            }
+            view.measures.push(measure);
+        } else {
+            view.dimension_exprs.insert(name.to_lowercase(), expr);
+        }
+    }
+    view.base_query = read(projection);
+    view.metadata_query_sql = None;
+    view.base_relation_sql = Some(read(rows));
+    let id = read(fact_id);
+    view.projected_fact_id = (!id.is_empty()).then_some(id);
+    view.volatile_projection = volatile_projection;
+    view.retained_fact_id = None;
+    view.base_table = None;
+    crate::sql::measures::import_measure_view(&read(key), view);
+}
+
 /// Snapshot a measure view catalog entry before a speculative rewrite mutates it.
 #[no_mangle]
 pub extern "C" fn yardstick_snapshot_measure_view(view_name: *const c_char) -> *mut c_void {
@@ -386,6 +488,16 @@ pub extern "C" fn yardstick_process_create_view(sql: *const c_char) -> Yardstick
 /// Expand AGGREGATE() function calls in a SELECT statement
 #[no_mangle]
 pub extern "C" fn yardstick_expand_aggregate(sql: *const c_char) -> YardstickAggregateResult {
+    expand_sql(sql, expand_aggregate_with_at)
+}
+
+/// Expand a declaration's retained projection exactly like its physical SELECT.
+#[no_mangle]
+pub extern "C" fn yardstick_expand_inherited_projection(sql: *const c_char) -> YardstickAggregateResult {
+    expand_sql(sql, crate::sql::measures::expand_inherited_projection)
+}
+
+fn expand_sql(sql: *const c_char, expand: fn(&str) -> crate::sql::AggregateExpandResult) -> YardstickAggregateResult {
     if sql.is_null() {
         return YardstickAggregateResult {
             had_aggregate: false,
@@ -409,7 +521,7 @@ pub extern "C" fn yardstick_expand_aggregate(sql: *const c_char) -> YardstickAgg
         }
     };
 
-    let result = expand_aggregate_with_at(sql_str);
+    let result = expand(sql_str);
 
     YardstickAggregateResult {
         had_aggregate: result.had_aggregate,

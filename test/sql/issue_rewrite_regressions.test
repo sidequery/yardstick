@@ -168,18 +168,16 @@ WHERE amount>avg_amount HAVING cnt>=1;
 2023	1
 2024	3
 
-# A join does not restrict a measure by itself; only WHERE does. The South and
-# East rows have no match in the join and still count.
+# A visible source row must match the join and pass the WHERE filter.
 query II rowsort
 SELECT year, AGGREGATE(issue_count) FROM issue_sales_v
 JOIN (SELECT 'North' AS region) r ON r.region=issue_sales_v.region
 WHERE amount>20 GROUP BY year;
 ----
 2023	1
-2024	4
+2024	1
 
-# The same holds for a `SELECT *` measure view, whose columns are not recorded:
-# its rows are compared whole.
+# The same holds for a `SELECT *` measure view.
 statement ok
 CREATE VIEW issue_star_v AS SELECT *, SUM(amount) AS MEASURE star_revenue, COUNT(*) AS MEASURE star_count FROM issue_sales;
 
@@ -189,7 +187,7 @@ JOIN (SELECT 'North' AS region) r ON r.region=issue_star_v.region
 WHERE amount>20 GROUP BY year;
 ----
 2023	1
-2024	4
+2024	1
 
 # A filter on a joined column applies to the rows it matches.
 query III rowsort

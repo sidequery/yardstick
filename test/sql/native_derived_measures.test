@@ -1,0 +1,97 @@
+# name: test/sql/native_derived_measures.test
+# description: Resolve sibling declarations once and evaluate formula contexts at the call site.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE derived_sales(y INTEGER, amount INTEGER, expense INTEGER, revenue INTEGER);
+
+statement ok
+INSERT INTO derived_sales VALUES (2023,10,3,1), (2023,20,5,1), (2024,50,12,1);
+
+statement ok
+CREATE VIEW derived_v AS
+SELECT y,
+       SUM(amount) AS MEASURE revenue,
+       SUM(expense) AS MEASURE "Total cost",
+       COUNT(*) AS MEASURE n,
+       revenue - "Total cost" AS MEASURE profit,
+       ROUND(profit / revenue, 3) AS MEASURE margin,
+       COALESCE(revenue, 0) AS MEASURE safe_revenue,
+       ROUND(revenue / n, 2) AS MEASURE aov,
+       SUM(revenue) + revenue AS MEASURE combined,
+       revenue AT (SET y = CURRENT y - 1) AS MEASURE prior,
+       revenue / revenue AT (ALL) AS MEASURE share,
+       prior AT (SET y = CURRENT y + 1) AS MEASURE restored,
+       (revenue - "Total cost") AT (ALL) AS MEASURE global_profit
+FROM derived_sales;
+
+# The aggregate argument named revenue is the input column. The other
+# revenue in combined is the measure. Distinguish the two at every depth.
+query IRRRRR rowsort
+SELECT y, AGGREGATE(profit), AGGREGATE(margin), AGGREGATE(safe_revenue),
+       AGGREGATE(aov), AGGREGATE(combined)
+FROM derived_v;
+----
+2023	22	0.733	30	15	32
+2024	38	0.76	50	50	51
+
+query IRRRR rowsort
+SELECT y, AGGREGATE(prior), AGGREGATE(share), AGGREGATE(restored), AGGREGATE(global_profit)
+FROM derived_v GROUP BY y;
+----
+2023	NULL	0.375	30	60
+2024	30	0.625	50	60
+
+query IRR
+SELECT y, prior, share FROM derived_v WHERE y = 2024 GROUP BY y;
+----
+2024	30	0.625
+
+# The caller's modifier changes what CURRENT sees inside the definition.
+query IRR rowsort
+SELECT y, AGGREGATE(prior) AT (SET y = 2024), AGGREGATE(share) AT (ALL)
+FROM derived_v GROUP BY y;
+----
+2023	30	1
+2024	30	1
+
+# A call-level FILTER applies to both leaves, including the shifted one.
+query IRR rowsort
+SELECT y, AGGREGATE(prior) FILTER (WHERE y=2023), AGGREGATE(share) FILTER (WHERE y=2023)
+FROM derived_v;
+----
+2023	NULL	1
+2024	30	NULL
+
+query IRR rowsort
+SELECT y, AGGREGATE(prior) OVER (PARTITION BY y), AGGREGATE(share) OVER (PARTITION BY y)
+FROM derived_v;
+----
+2023	NULL	0.375
+2023	NULL	0.375
+2024	30	0.625
+
+# Siblings use their declaration names. CURRENT sees the exposed fiscal year.
+statement ok
+CREATE VIEW derived_renamed(fiscal_year, sales, comparison, delta) AS
+SELECT y, SUM(amount) AS MEASURE "Gross revenue",
+       "Gross revenue" AT (SET y = CURRENT y - 1) AS MEASURE prev,
+       COALESCE("Gross revenue" - prev, 0) AS MEASURE change_amount
+FROM derived_sales;
+
+query IRRR rowsort
+SELECT fiscal_year, AGGREGATE(sales), AGGREGATE(comparison), AGGREGATE(delta)
+FROM derived_renamed;
+----
+2023	30	NULL	0
+2024	50	30	20
+
+statement error
+CREATE VIEW derived_cycle AS
+SELECT y, ROUND(b / 2) AS MEASURE a, a AT (ALL) AS MEASURE b FROM derived_sales;
+----
+Cyclic AS MEASURE declaration reference

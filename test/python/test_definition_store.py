@@ -33,7 +33,9 @@ class DefinitionStoreTests(unittest.TestCase):
         self.addCleanup(self.scratch.cleanup)
         self.store = Path(self.scratch.name) / "definitions.duckdb"
 
-    def run_sql(self, sql, *, readonly=False, ducklake=False, disable_inlining=False, expect_error=False, header=False):
+    def run_sql(
+        self, sql, *, readonly=False, ducklake=False, disable_inlining=False, expect_error=False, header=False, setup=None,
+    ):
         args = [self.cli, "-unsigned", "-batch", "-csv", "-header" if header else "-noheader", "-init", os.devnull]
         args += ["-cmd", f"LOAD {sql_string(self.extension)}"]
         if ducklake:
@@ -47,7 +49,10 @@ class DefinitionStoreTests(unittest.TestCase):
             attach += " (READ_ONLY)"
         elif disable_inlining:
             attach += " (DATA_INLINING_ROW_LIMIT 0)"
-        args += ["-cmd", attach, "-c", sql]
+        args += ["-cmd", attach]
+        if setup:
+            args += ["-cmd", setup]
+        args += ["-c", sql]
         environment = os.environ.copy()
         environment.pop("CODEX_CI", None)  # Keep the CLI's ordinary CSV output.
         result = subprocess.run(args, text=True, capture_output=True, env=environment, timeout=60)
@@ -95,7 +100,50 @@ class DefinitionStoreTests(unittest.TestCase):
         )
         self.assertIn("sales_v", error)
 
+    def test_implicit_projection_after_separate_cli_submission(self):
+        # The CLI can parse ordinary SQL with autocomplete before Yardstick.
+        setup = (
+            "create table facts as select * from (values (1,10),(1,20),(2,40)) f(y,amount);"
+            "create view metrics as select y, sum(amount) as measure revenue from facts;"
+        )
+        rows = self.run_sql("select * from metrics order by y", setup=setup, header=True)
+        self.assertEqual(rows, [["y", "revenue"], ["1", "30"], ["2", "40"]])
+        rows = self.run_sql(
+            "select y, revenue / 100, coalesce(revenue,0) from metrics order by y", setup=setup,
+        )
+        self.assertEqual(rows, [["1", "0.3", "30"], ["2", "0.4", "40"]])
+        rows = self.run_sql("with metrics as (select 17 as revenue) select revenue from metrics", setup=setup)
+        self.assertEqual(rows, [["17"]])
+        # R25. Resolve the schema before matching the relation's name.
+        rows = self.run_sql("select main.metrics.revenue+1 from metrics", setup=setup)
+        self.assertEqual(rows, [["71"]])
+        error = self.run_sql("select missing.metrics.revenue from metrics", setup=setup, expect_error=True)
+        self.assertIn("missing", error)
+        # R26. Both the legacy post-bind hook and the native parser must
+        # apply column lists by position, including a reused measure name.
+        rows = self.run_sql(
+            "select * from metrics x(revenue, total) order by revenue", setup=setup, header=True,
+        )
+        self.assertEqual(rows, [["revenue", "total"], ["1", "30"], ["2", "40"]])
+        rows = self.run_sql(
+            "select x.revenue+1 from metrics x(revenue, total) order by 1", setup=setup,
+        )
+        self.assertEqual(rows, [["2"], ["2"], ["3"]])
+        rows = self.run_sql("select total+1 from metrics x(yr, total)", setup=setup)
+        self.assertEqual(rows, [["71"]])
+
     def test_unrelated_measure_keeps_duplicate_output_names(self):
+        # T01. Native PREPARE preserves both column headers through a plain view.
+        rows = self.run_sql(
+            "prepare ordinary as select y,y from reg where y=?; execute ordinary(1);",
+            setup=(
+                "create table facts as select * from (values (1,10),(1,20),(2,40)) f(y,x);"
+                "create view m as select y,sum(x) as measure r from facts;"
+                "create view reg as select * from facts;"
+            ),
+            header=True,
+        )
+        self.assertEqual(rows, [["y", "y"], ["1", "1"], ["1", "1"]])
         rows = self.run_sql(
             "create table facts as select 7 as i;"
             "create view metrics as select sum(i) as measure total from facts;"

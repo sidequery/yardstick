@@ -26,6 +26,15 @@ void yardstick_rename_measure_view(const char* old_name, const char* new_name);
 
 /* Borrow a native catalog snapshot and copy its definition into this binding. */
 void yardstick_import_measure_view(const char* key, const void* snapshot);
+void yardstick_alias_measure_view(const char *source, const char *key, const char *const *names,
+                                 const char *const *aliases, size_t count);
+char *yardstick_measure_query(const char *key);
+char *yardstick_measure_formula(const char *key, const char *column);
+char *yardstick_projected_fact_id(const char *key);
+void yardstick_project_measure_view(const char *source, const char *key, const char *rows,
+                                   const char *projection, const char *const *names,
+                                   const char *const *expressions, const char *const *formulas, size_t count,
+                                   const char *fact_id, bool volatile_projection);
 
 /* =============================================================================
  * AT Modifier Types (matches ContextModifier enum in Rust)
@@ -38,6 +47,7 @@ typedef enum {
     YARDSTICK_AT_SET,           /* AT (SET dimension = expr) */
     YARDSTICK_AT_WHERE,         /* AT (WHERE condition) */
     YARDSTICK_AT_VISIBLE,       /* AT (VISIBLE) */
+    YARDSTICK_AT_SET_IN,        /* AT (SET dimension IN (expr, ...)) */
 } YardstickAtType;
 
 /* Single AT modifier */
@@ -63,6 +73,8 @@ typedef struct {
     const char* call_sql;       /* Native call AST, without enclosing AT suffixes */
     bool is_window;
     bool has_decorations;
+    bool export_state;
+    uint32_t argument_start; /* Native argument byte offset, inside any surrounding parentheses */
 } YardstickAggregateCall;
 
 /* List of all AGGREGATE() calls found in SQL */
@@ -126,9 +138,14 @@ typedef struct {
 
 YardstickCurrentReferenceList* yardstick_find_current_references(const char* expression);
 void yardstick_free_current_reference_list(YardstickCurrentReferenceList* references);
-/* -1 when native grammar unavailable; otherwise 0/1 for a constant equality proof. */
-int32_t yardstick_current_where_is_single_valued(const char* predicate, const char* dimension,
-                                               const char* qualifier);
+/* SQL list of possible dimension values. NULL means no finite proof.
+ * A residual predicate may still constrain choices from another modifier. */
+char* yardstick_current_choices(const char* predicate, const char* dimension,
+                               const char* qualifier, const char* type_reference, char** residual);
+char* yardstick_current_domain(const char* values, const char* type_reference, bool null_safe);
+/* Shared scalar and window choice operations. Free results with yardstick_free. */
+char* yardstick_current_intersection(const char* left, const char* right);
+char* yardstick_current_singleton(const char* domain);
 /* Structural expression equality, including identifier and literal semantics. */
 int32_t yardstick_expressions_equal(const char* left, const char* right);
 /* Rebind a visible filter to recomputation rows, preserving nested/outer scopes.
@@ -137,7 +154,9 @@ char* yardstick_rewrite_visible_filter(const char* expression, const char* local
                                      const char* const* dimension_names,
                                      const char* const* dimension_expressions, size_t dimension_count,
                                      const char* const* excluded_dimensions, size_t excluded_count,
-                                     char** error);
+                                     const char* const* binding_ctes, size_t binding_count,
+                                     const char* const* outer_queries, size_t outer_count,
+                                     char** outer_expression, char** error);
 
 /* Complete native SELECT scopes, including nested queries and set operands. */
 typedef struct {
@@ -152,6 +171,7 @@ typedef struct {
     const char** visible_ctes;
     size_t visible_cte_count;
     YardstickCteDefinition* cte_definitions;
+    bool relation_input; /* CTE, derived table, or view projection */
 } YardstickQueryScope;
 
 typedef struct {
@@ -175,6 +195,7 @@ typedef struct {
     bool is_aggregate;          /* Contains SUM/COUNT/AVG/MIN/MAX */
     bool is_star;               /* True if SELECT * or table.* */
     bool is_measure_ref;        /* True if references AGGREGATE() */
+    bool parameter_scalar;      /* No row dependencies to group by */
     bool contains_subquery;     /* Group outer dependencies instead of the subquery expression */
     bool contains_window;       /* Window expressions are not implicit grouping keys */
     const char* reference_column; /* Native direct column reference, decoded */
@@ -191,13 +212,29 @@ typedef struct {
     bool schema_qualified;     /* A qualified catalog reference cannot resolve to a CTE */
 } YardstickTableRef;
 
-/* Native shorthand operand, excluding its AT suffix and SELECT alias. */
+/* Source edit contingent on resolving the named operand as a measure. */
 typedef struct {
     const char* column;
     const char* qualifier;
     uint32_t start_pos;
     uint32_t end_pos;
+    const char* replacement; /* NULL for a default-context column */
+    bool in_where;
+    bool star;
+    bool expand_alias; /* Substitute the original SELECT expression before lowering this clause. */
+    bool outer_capture; /* An explicit operand must bind in an enclosing SELECT. */
+    uint32_t lambda_start; /* Enclosing lambda call span, or 0/0 outside a lambda. */
+    uint32_t lambda_end;
+    uint32_t volatile_start; /* Compound operand sharing one volatile AT. */
+    uint32_t volatile_end;
 } YardstickMeasureReference;
+
+/* A joined grouping key. A NULL inner_key partitions only VISIBLE membership. */
+typedef struct {
+    const char* source;
+    const char* outer_key;
+    const char* inner_key;
+} YardstickJoinEquality;
 
 /* Full SELECT clause information */
 typedef struct {
@@ -213,6 +250,7 @@ typedef struct {
     size_t group_by_count;
     bool has_group_by;
     bool group_by_all;          /* True if GROUP BY ALL */
+    bool has_aggregate;         /* Ordinary aggregate in this SELECT scope, including ORDER BY */
 
     /* WHERE clause */
     const char* where_clause;   /* NULL if none */
@@ -221,6 +259,23 @@ typedef struct {
     bool native_parsed;         /* Exact expression-only spans and scoped references */
     YardstickMeasureReference* at_references;
     size_t at_reference_count;
+    const char* measure_binding_error; /* Resolved semantic error, never a parser fallback. */
+    bool has_join; /* Includes SEMI/ANTI joins with only one visible binding. */
+    bool has_sample; /* Sampling changes row membership before aggregation. */
+    const char** join_names; /* Unambiguous output names and their bound expressions. */
+    const char** join_expressions;
+    size_t join_name_count;
+    YardstickJoinEquality* join_equalities;
+    size_t join_equality_count;
+    const char* join_alias_sql; /* Resolved whole-join aliases, preserving the measure's source domain. */
+    /* Supplied only for a declaration's executable SELECT. */
+    bool expands_rows;
+    bool needs_projection; /* Scoped expressions must retain their original bindings. */
+    bool volatile_projection;
+    const char* replay_query_sql; /* WHERE and QUALIFY aliases resolved in their original scope */
+    const char** replay_reserved_names; /* Private-looking names already present in the input payload. */
+    size_t replay_reserved_count;
+    const char* expanded_group_sql; /* Fact identities assigned before a GROUP BY expansion. */
 } YardstickSelectInfo;
 
 /* =============================================================================
@@ -236,6 +291,7 @@ typedef struct {
     bool is_identifier;         /* True if just a column reference */
     const char* error;          /* NULL if success */
     bool is_scalar;             /* Parser reports no column/subquery dependency, not foldability */
+    size_t argument_count;      /* Top-level function arguments, including ROW fields */
 } YardstickExpressionInfo;
 
 /* =============================================================================
@@ -262,6 +318,8 @@ typedef struct {
     const char* error;
     bool native_parsed;        /* Native declaration list is authoritative, including empty */
     const char* metadata_query_sql; /* SELECT with effective view output aliases, for metadata only */
+    const char* inherited_query_sql; /* Projection over the input measure's contributing rows */
+    const char* inherited_fact_id;   /* Original identity for overlapping input groups */
     bool requires_binding;     /* Column-list metadata needs bind-time lifecycle handling */
 } YardstickCreateViewInfo;
 
@@ -306,7 +364,7 @@ void yardstick_free_aggregate_list(YardstickAggregateCallList* list);
  */
 YardstickSelectInfo* yardstick_parse_select(const char* sql);
 YardstickSelectInfo* yardstick_parse_select_with_ctes(const char* sql,
-    const char* const* binding_ctes, size_t binding_cte_count);
+    const char* const* binding_ctes, size_t binding_cte_count, bool fact_projection);
 
 /**
  * Inline SELECT aliases inside complex ORDER BY expressions when they reference
@@ -471,6 +529,7 @@ void yardstick_restore_measure_view_snapshot(const char* view_name, void* snapsh
 void yardstick_free_measure_view_snapshot(void* snapshot);
 struct YardstickCreateViewResult yardstick_process_create_view(const char* sql);
 struct YardstickAggregateResult yardstick_expand_aggregate(const char* sql);
+struct YardstickAggregateResult yardstick_expand_inherited_projection(const char* sql);
 struct YardstickMeasureAggResult yardstick_get_measure_aggregation(const char* column_name);
 
 void yardstick_free(char* ptr);

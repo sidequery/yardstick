@@ -1,5 +1,5 @@
 # name: test/sql/issue_scalar_measure_scan.test
-# description: Scalar consumers preserve grouped-view semantics when they only need row existence.
+# description: Measures preserve base rows and evaluate the global group over empty inputs.
 # group: [yardstick]
 
 require yardstick
@@ -17,6 +17,76 @@ SELECT year, region,
        COUNT(*) AS MEASURE order_count,
        COUNT(DISTINCT year) AS MEASURE years
 FROM scan_sales;
+
+# Declaring a non-additive measure must not group the source implicitly.
+query II rowsort
+SELECT year, COUNT(*) FROM scan_v GROUP BY year;
+----
+2023	2
+2024	1
+
+query III
+SELECT COUNT(*), AGGREGATE(order_count), AGGREGATE(years) FROM scan_v;
+----
+3	3	2
+
+statement ok
+CREATE VIEW scan_distribution_v AS
+SELECT year, MEDIAN(amount) AS MEASURE med,
+       MODE(amount) AS MEASURE most_common,
+       QUANTILE_DISC(amount, 0.5) AS MEASURE middle,
+       PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY amount) AS MEASURE p50
+FROM scan_sales;
+
+query IIRIR
+SELECT COUNT(*), AGGREGATE(most_common) AT (WHERE year = 2024),
+       AGGREGATE(med), AGGREGATE(middle), AGGREGATE(p50)
+FROM scan_distribution_v;
+----
+3	28	15.0	15	15.0
+
+query IIRR
+SELECT AGGREGATE(order_count), AGGREGATE(years), AGGREGATE(revenue),
+       AGGREGATE(revenue) AT (ALL)
+FROM scan_v WHERE FALSE;
+----
+0	0	NULL	55.0
+
+query III
+SELECT AGGREGATE(order_count) AT (VISIBLE),
+       AGGREGATE(order_count) AT (SET year = 2023),
+       AGGREGATE(order_count) AT (WHERE year = 2024)
+FROM scan_v WHERE year = 1900;
+----
+0	2	1
+
+# Explicit grouping on empty input emits no groups.
+query II
+SELECT year, AGGREGATE(order_count) FROM scan_v WHERE FALSE GROUP BY year;
+----
+
+# The explicit global grouping set still produces its single row.
+query II
+SELECT AGGREGATE(order_count), AGGREGATE(revenue) AT (ALL)
+FROM scan_v WHERE FALSE GROUP BY ();
+----
+0	55
+
+query I
+SELECT AGGREGATE(order_count) FROM scan_v WHERE FALSE OFFSET 0;
+----
+0
+
+query I
+SELECT AGGREGATE(order_count) FROM scan_v FETCH FIRST 1 ROW ONLY;
+----
+3
+
+query I
+SELECT AGGREGATE(order_count) FROM scan_v WHERE region = ';' -- No matches
+;
+----
+0
 
 query RR
 SELECT AGGREGATE(v.revenue), AGGREGATE(v.order_count) FROM scan_v AS v;
@@ -54,7 +124,41 @@ FROM scan_sales GROUP BY year HAVING COUNT(*) > 100;
 query I
 SELECT AGGREGATE(order_count) FROM scan_having_v;
 ----
-NULL
+0
+
+# The qualifying groups retain every original fact. Removing context
+# filters must not restore facts removed by the defining view.
+statement ok
+CREATE VIEW scan_popular_v AS
+SELECT year + 1 AS next_year, COUNT(*) AS MEASURE order_count,
+       SUM(amount) AS MEASURE revenue
+FROM scan_sales GROUP BY next_year HAVING COUNT(*) > 1;
+
+query III
+SELECT COUNT(*), AGGREGATE(order_count), AGGREGATE(revenue) AT (ALL) FROM scan_popular_v;
+----
+1	2	27
+
+# Row selection inside a definition precedes every consuming context.
+statement ok
+CREATE VIEW scan_zero_v AS
+SELECT year, COUNT(*) AS MEASURE order_count FROM scan_sales LIMIT 0;
+
+query II
+SELECT AGGREGATE(order_count), AGGREGATE(order_count) AT (ALL) FROM scan_zero_v;
+----
+0	0
+
+statement ok
+CREATE VIEW scan_top_v AS
+SELECT year, SUM(amount) AS MEASURE revenue
+FROM scan_sales QUALIFY row_number() OVER (PARTITION BY year ORDER BY amount DESC) = 1
+ORDER BY year LIMIT 1;
+
+query II
+SELECT COUNT(*), AGGREGATE(revenue) AT (ALL) FROM scan_top_v;
+----
+1	15
 
 # Bind the row source through the view, including when another schema has a
 # different table under the same name.
@@ -81,15 +185,25 @@ DELETE FROM scan_sales;
 query RR
 SELECT AGGREGATE(revenue), AGGREGATE(order_count) FROM scan_v;
 ----
-NULL	NULL
+NULL	0.0
 
-# A global aggregate still produces a row on empty input.
+# A measure-only view preserves zero rows while its scalar consumer has one group.
 statement ok
 CREATE VIEW scan_global_v AS
 SELECT COUNT(*) AS MEASURE order_count, COUNT(DISTINCT year) AS MEASURE years
 FROM scan_sales;
 
 query I
+SELECT COUNT(*) FROM scan_global_v;
+----
+0
+
+query I
 SELECT AGGREGATE(order_count) FROM scan_global_v;
+----
+0
+
+query I
+SELECT AGGREGATE(order_count) FROM scan_global_v GROUP BY GROUPING SETS (());
 ----
 0

@@ -1,0 +1,174 @@
+# name: test/sql/native_measure_relations.test
+# description: Inline declarations and relation boundaries preserve measure formulas and contributing rows.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+CREATE TABLE rel_orders(y INTEGER, product VARCHAR, customer VARCHAR, amount INTEGER);
+
+statement ok
+INSERT INTO rel_orders VALUES (2023,'A','Alice',10), (2023,'A','Bob',20),
+                              (2024,'A','Alice',30), (2024,'B','Carol',40);
+
+# Listing 6 uses an inline measure and a bare numerator.
+query TIR rowsort
+SELECT product, revenue, revenue / revenue AT (ALL product)
+FROM (SELECT *, SUM(amount) AS MEASURE revenue FROM rel_orders) AS o
+GROUP BY product;
+----
+A	60	0.6
+B	40	0.4
+
+# Listing 7 reaches rows excluded by the consuming filter.
+query TIII rowsort
+SELECT product, y, revenue, revenue AT (SET y=CURRENT y-1)
+FROM (SELECT *, SUM(amount) AS MEASURE revenue FROM rel_orders)
+WHERE y=2024 GROUP BY product,y;
+----
+A	2024	30	30
+B	2024	40	NULL
+
+query II rowsort
+WITH m AS (SELECT y, SUM(amount) AS MEASURE revenue FROM rel_orders),
+     q AS (SELECT y, revenue * 2 AS MEASURE doubled FROM m)
+SELECT y, AGGREGATE(doubled) FROM q;
+----
+2023	60
+2024	140
+
+# Listing 8 uses all three evaluation contexts in the same rollup.
+query TIIII rowsort
+SELECT o.product, COUNT(*), AGGREGATE(o.revenue), o.revenue AT (VISIBLE), o.revenue
+FROM (SELECT *, SUM(amount) AS MEASURE revenue FROM rel_orders) o
+WHERE customer <> 'Bob' GROUP BY ROLLUP(o.product);
+----
+A	2	40	40	60
+B	1	40	40	40
+NULL	3	80	80	100
+
+# Listing 9. An adult with no orders must be absent from VISIBLE.
+statement ok
+CREATE TABLE rel_customers AS SELECT * FROM (VALUES
+    ('Alice',30),('Bob',16),('Carol',40),('Dave',50)) c(customer,age);
+
+query TIRRR rowsort
+WITH customers AS (SELECT *, AVG(age) AS MEASURE avg_age FROM rel_customers)
+SELECT product, count(*), avg(age), c.avg_age, c.avg_age AT (VISIBLE)
+FROM rel_orders JOIN customers c USING(customer)
+WHERE age >= 18 GROUP BY product;
+----
+A	2	30	34	35
+B	1	40	34	35
+
+query TI rowsort
+SELECT product, SUM(amount) AS MEASURE revenue FROM rel_orders;
+----
+A	60
+B	40
+
+statement ok
+CREATE VIEW rel_totals AS
+SELECT y,product,customer,SUM(amount) AS MEASURE revenue,
+       COUNT(DISTINCT customer) AS MEASURE buyers FROM rel_orders;
+
+query TII rowsort
+WITH grouped AS (SELECT product, revenue, buyers FROM rel_totals GROUP BY product HAVING count(*)>1)
+SELECT product, AGGREGATE(revenue), AGGREGATE(buyers) FROM grouped GROUP BY product;
+----
+A	60	2
+
+query II
+WITH a AS (SELECT * FROM rel_totals WHERE y=2023),
+     b AS (SELECT * FROM a ORDER BY customer LIMIT 1)
+SELECT AGGREGATE(revenue) AT (ALL), AGGREGATE(buyers) FROM b;
+----
+10	1
+
+query TI rowsort
+WITH f AS (SELECT DISTINCT product AS p, revenue AS gross FROM rel_totals)
+SELECT p, AGGREGATE(gross) FROM f GROUP BY p;
+----
+A	60
+B	40
+
+statement ok
+CREATE VIEW rel_subset AS SELECT y, revenue FROM rel_totals WHERE y=2023;
+
+query II
+SELECT * FROM rel_subset;
+----
+2023	30
+
+# A projection alias must trigger implicit binding even when the consuming
+# query contains neither the source view name nor the original measure name.
+statement ok
+CREATE VIEW rel_source AS SELECT y, SUM(amount) AS MEASURE original FROM rel_orders;
+
+statement ok
+CREATE VIEW rel_alias AS SELECT y AS yr, original AS renamed FROM rel_source WHERE y=2023;
+
+query IIR
+SELECT yr, renamed, renamed / 100 FROM rel_alias;
+----
+2023	30	0.3
+
+statement ok
+CREATE OR REPLACE VIEW rel_source AS SELECT y, SUM(2 * amount) AS MEASURE original FROM rel_orders;
+
+query II
+SELECT yr, renamed FROM rel_alias;
+----
+2023	60
+
+statement ok
+CREATE VIEW rel_double AS SELECT y,revenue * 2 AS MEASURE doubled FROM rel_totals WHERE y=2023;
+
+query II
+SELECT y,AGGREGATE(doubled) FROM rel_double GROUP BY y;
+----
+2023	60
+
+statement ok
+CREATE VIEW rel_union AS
+SELECT y, SUM(amount) AS MEASURE total FROM rel_orders WHERE y=2023
+UNION ALL
+SELECT y, SUM(amount) AS MEASURE total FROM rel_orders WHERE y=2024;
+
+query III rowsort
+SELECT y,COUNT(*),AGGREGATE(total) FROM rel_union GROUP BY y;
+----
+2023	2	30
+2024	2	70
+
+statement ok
+CREATE VIEW rel_distinct_union AS
+SELECT y, SUM(amount) AS MEASURE total FROM rel_orders WHERE customer='Alice'
+UNION
+SELECT y, SUM(amount) AS MEASURE total FROM rel_orders WHERE customer<>'Alice';
+
+query III rowsort
+SELECT y,COUNT(*),AGGREGATE(total) FROM rel_distinct_union GROUP BY y;
+----
+2023	1	30
+2024	1	70
+
+statement error
+CREATE VIEW rel_incompatible AS
+SELECT y, SUM(amount) AS MEASURE total FROM rel_orders
+UNION ALL
+SELECT y, AVG(amount) AS MEASURE total FROM rel_orders;
+----
+identical dimensions and formulas
+
+statement ok
+SET yardstick_definition_table='temp.main.rel_definitions';
+
+query II rowsort
+WITH m AS (SELECT y,SUM(amount) AS MEASURE total FROM rel_orders)
+SELECT y,AGGREGATE(total) FROM m;
+----
+2023	30
+2024	70

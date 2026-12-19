@@ -64,6 +64,31 @@ SELECT MONTH(day), "AGGREGATE"(modifier_revenue) AT (SET MONTH(day) = 2 ALL "mon
 1	30.0
 2	30.0
 
+query II
+SELECT AGGREGATE(modifier_revenue) AT (WHERE month(day) = 2 SET month(day) = CURRENT month(day) - 1),
+       AGGREGATE(modifier_revenue) AT (WHERE month(day) = 2 SET month(day) IN (CURRENT month(day), 1))
+FROM modifier_dates_v;
+----
+10	30
+
+query II rowsort
+SELECT month(v.day), "AGGREGATE"(modifier_revenue) AT (SET month(day) = CURRENT month(day) - 1)
+FROM modifier_dates_v AS v;
+----
+1	NULL
+2	10
+
+query II rowsort
+SELECT month(day), AGGREGATE(modifier_revenue) OVER () AT (SET label IN ('US', 'EU'))
+FROM modifier_dates_v;
+----
+1	10
+2	10
+
+statement error
+SELECT AGGREGATE(modifier_revenue) AT (SET label IN ()) FROM modifier_dates_v;
+----
+Parser Error
 
 statement ok
 DROP VIEW modifier_dates_v;
