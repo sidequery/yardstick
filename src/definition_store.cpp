@@ -1478,6 +1478,7 @@ string NormalizeNativeDmlInputs(const string &sql, SQLStatement &statement) {
     auto query = StatementQuery(statement);
     if (!query) return sql;
     vector<TableRef *> inputs;
+    TableRef *target;
     vector<unique_ptr<ParsedExpression> *> expressions;
     std::unordered_map<TableRef *, identifier_set_t> join_keys;
     bool all_columns = false;
@@ -1486,15 +1487,18 @@ string NormalizeNativeDmlInputs(const string &sql, SQLStatement &statement) {
     };
     if (query->type == QueryNodeType::UPDATE_QUERY_NODE) {
         auto &update = query->Cast<UpdateQueryNode>();
+        target = update.table.get();
         if (update.from_table) inputs.push_back(update.from_table.get());
         inspect(update.set_info->condition);
         for (auto &value : update.set_info->expressions) inspect(value);
     } else if (query->type == QueryNodeType::DELETE_QUERY_NODE) {
         auto &del = query->Cast<DeleteQueryNode>();
+        target = del.table.get();
         for (auto &ref : del.using_clauses) inputs.push_back(ref.get());
         inspect(del.condition);
     } else if (query->type == QueryNodeType::MERGE_QUERY_NODE) {
         auto &merge = query->Cast<MergeQueryNode>();
+        target = merge.target.get();
         inputs.push_back(merge.source.get());
         inspect(merge.join_condition);
         join_keys[merge.source.get()].insert(merge.using_columns.begin(), merge.using_columns.end());
@@ -1516,12 +1520,22 @@ string NormalizeNativeDmlInputs(const string &sql, SQLStatement &statement) {
     }
     std::map<idx_t, pair<idx_t, string>, std::greater<idx_t>> edits;
     auto tokens = Parser::Tokenize(sql);
-    auto layout = [&](TableRef &ref, bool original = false) {
+    auto layout = [&](TableRef &ref, bool original = false, Identifier qualifier = Identifier()) {
         SelectNode probe;
         probe.from_table = ref.Copy();
         if (original) probe.from_table->column_name_alias.clear();
-        probe.select_list.push_back(make_uniq<StarExpression>());
+        probe.select_list.push_back(make_uniq<StarExpression>(qualifier));
         return BindNativeYardstickProbe(probe, {query}).names;
+    };
+    auto roots = inputs;
+    roots.push_back(target);
+    auto qualified = [&](const Identifier &relation, const Identifier &name) {
+        for (auto *root : roots) {
+            if (!HasNativeQualifier(*root, relation)) continue;
+            auto columns = layout(*root, false, relation);
+            if (std::find(columns.begin(), columns.end(), name) != columns.end()) return true;
+        }
+        return false;
     };
     for (idx_t i = 0; i < inputs.size(); ++i) {
         auto &ref = *inputs[i];
@@ -1542,7 +1556,7 @@ string NormalizeNativeDmlInputs(const string &sql, SQLStatement &statement) {
             join_keys[join.right.get()] = std::move(keys);
         }
     }
-    // A scalar subquery can capture a source column, but names supplied
+    // A scalar or lateral subquery can capture a source column, but names supplied
     // by its own FROM and lambda parameters must never change write grain.
     struct Reference {
         const ColumnRefExpression *column;
@@ -1567,12 +1581,24 @@ string NormalizeNativeDmlInputs(const string &sql, SQLStatement &statement) {
         }
         auto alias = ref.alias.empty() ? base.Table() : ref.alias;
         if (!inspected) {
-            for (auto *expr : expressions) {
-                VisitNativeFreeColumns(*expr, *query, [&](const ColumnRefExpression &column, const string &field) {
-                    references.push_back({&column, field});
-                });
+            auto collect = [&](const ColumnRefExpression &column, const string &field) {
+                references.push_back({&column, field});
+            };
+            for (auto *expr : expressions) VisitNativeFreeColumns(*expr, *query, collect);
+            // Visit leaves separately so the join's left input remains visible
+            // as a dependency of a lateral right input.
+            for (auto *leaf : inputs) {
+                if (leaf->type == TableReferenceType::SUBQUERY || leaf->type == TableReferenceType::TABLE_FUNCTION ||
+                    leaf->type == TableReferenceType::EXPRESSION_LIST) {
+                    VisitNativeFreeColumns(*leaf, *query, collect);
+                }
             }
             inspected = true;
+        }
+        auto names = layout(ref, true);
+        auto exposed = names;
+        for (idx_t i = 0; i < exposed.size() && i < ref.column_name_alias.size(); ++i) {
+            exposed[i] = ref.column_name_alias[i];
         }
         auto wanted = join_keys[input];
         bool whole = all_columns;
@@ -1594,6 +1620,13 @@ string NormalizeNativeDmlInputs(const string &sql, SQLStatement &statement) {
                 if (path.size() >= 4 && path[0] == base.GetQualifiedName().Catalog() &&
                     path[1] == base.GetQualifiedName().Schema() && path[2] == alias) prefix = 2;
             }
+            if (!prefix && std::find(exposed.begin(), exposed.end(), path[0]) != exposed.end() &&
+                !qualified(path[0], path[1])) {
+                // detail.n can name a field of a struct column. DuckDB prefers
+                // a relation called detail only if it supplies n.
+                wanted.insert(path[0]);
+                continue;
+            }
             if (path[prefix] != alias) continue;
             wanted.insert(path[prefix + 1]);
             if (prefix) {
@@ -1605,13 +1638,10 @@ string NormalizeNativeDmlInputs(const string &sql, SQLStatement &statement) {
                 edits[location.Start()] = {location.End(), StringUtil::Join(names, ".")};
             }
         }
-        auto names = layout(ref, true);
         vector<string> projection;
         for (idx_t i = 0; i < names.size(); ++i) {
-            bool renamed = i < ref.column_name_alias.size();
-            auto &exposed = renamed ? ref.column_name_alias[i] : names[i];
-            if (whole || wanted.count(exposed)) projection.push_back(QuoteIdentifier(NameString(names[i])));
-            else if (renamed) projection.push_back("NULL"); // preserve column alias positions
+            if (whole || wanted.count(exposed[i])) projection.push_back(QuoteIdentifier(NameString(names[i])));
+            else if (i < ref.column_name_alias.size()) projection.push_back("NULL"); // preserve alias positions
         }
         if (projection.empty()) continue;
         auto span = BaseTableSpan(sql, tokens, base);

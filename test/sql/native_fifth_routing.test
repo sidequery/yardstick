@@ -174,6 +174,78 @@ select count(*) from dest;
 ----
 0
 
+# Lateral inputs may be the only consumers of a source column. Local
+# bindings must not demand unused or split the group on the varying detail.
+statement ok
+create view fields as select y,y*2 z,struct_pack(n:=x) detail,sum(x) as measure r,
+    sum(error('unused')::int) as measure unused from f;
+
+statement ok
+insert into dest values (1,0),(2,0);
+
+statement ok
+update dest set r=t.z from fields m cross join lateral (select m.z as z) t where dest.y=m.y;
+
+query II rowsort
+select * from dest;
+----
+1	2
+2	4
+
+statement ok
+update dest set r=t.z from fields m cross join unnest([m.r]) t(z) where dest.y=m.y;
+
+query II rowsort
+select * from dest;
+----
+1	30
+2	40
+
+statement ok
+update dest set r=m.r+t.z from fields m cross join lateral
+    (select m.unused+detail.n as z from (values (1,{'n':2})) m(unused,detail)) t where dest.y=m.y;
+
+query II rowsort
+select * from dest;
+----
+1	33
+2	43
+
+# An unqualified struct root retains its exposed name, including alias lists.
+statement ok
+update dest set r=detail.n from fields m where dest.y=m.y and m.y=2;
+
+query I
+select r from dest where y=2;
+----
+40
+
+statement ok
+update dest set r=info.n+1 from fields m(yr,z,info) where dest.y=m.yr and m.yr=2;
+
+query I
+select r from dest where y=2;
+----
+41
+
+# A matching relation wins only when the named field exists on that relation.
+statement ok
+update dest set r=m.r+detail.n from fields m cross join (values (5)) detail(n) where dest.y=m.y;
+
+query II rowsort
+select * from dest;
+----
+1	35
+2	45
+
+statement ok
+update dest set r=detail.n+2 from fields m cross join (values (5)) detail(k) where dest.y=m.y and m.y=2;
+
+query I
+select r from dest where y=2;
+----
+42
+
 # V11. Relation-form COPY TO evaluates a terminal projection in column order.
 statement ok
 copy m to '{TEST_DIR}/copy_measure.csv' (format csv,header);

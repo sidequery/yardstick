@@ -208,6 +208,7 @@ private:
             });
     }
 
+public:
     static void Qualifiers(const TableRef &table, Names &names) {
         if (!table.alias.empty()) {
             names.insert(StringUtil::Lower(table.alias.GetIdentifierName()));
@@ -226,6 +227,7 @@ private:
         }
     }
 
+private:
     static bool ProjectionNames(QueryNode &query, vector<Identifier> &names) {
         if (query.type == QueryNodeType::SET_OPERATION_NODE) {
             return ProjectionNames(*query.Cast<SetOperationNode>().children[0], names);
@@ -354,6 +356,7 @@ private:
             [&](unique_ptr<ParsedExpression> &expression) { Expression(expression, scope); });
     }
 
+public:
     void Table(TableRef &table, DecorationScope scope) {
         switch (table.type) {
         case TableReferenceType::JOIN: {
@@ -387,10 +390,22 @@ private:
 
 } // namespace
 
+bool HasNativeQualifier(const TableRef &table, const Identifier &name) {
+    Names qualifiers;
+    DecorationReferences::Qualifiers(table, qualifiers);
+    return qualifiers.count(StringUtil::Lower(name.GetIdentifierName())) != 0;
+}
+
 void VisitNativeFreeColumns(unique_ptr<ParsedExpression> &expression, QueryNode &owner, const NativeColumnVisitor &visit) {
     DecorationScope scope;
     scope.cte_scopes.push_back(&owner);
     DecorationReferences(visit).Expression(expression, std::move(scope));
+}
+
+void VisitNativeFreeColumns(TableRef &table, QueryNode &owner, const NativeColumnVisitor &visit) {
+    DecorationScope scope;
+    scope.cte_scopes.push_back(&owner);
+    DecorationReferences(visit).Table(table, std::move(scope));
 }
 
 bool BindDeclarationDecorations(FunctionExpression &call, const SelectNode &projection) {
