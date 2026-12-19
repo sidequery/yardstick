@@ -1,0 +1,149 @@
+# name: test/sql/native_fifth_validation.test
+# description: Bind stored declaration formulas and contexts before changing the definition table
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+set yardstick_definition_table='temp.main.defs';
+
+statement ok
+create table t as select * from (values (1,'N',10),(1,'S',20),(2,'N',40),(2,'S',80)) f(y,r,x);
+
+statement ok
+create view a as select y,sum(x) as measure m,count(*) as measure n from t;
+
+# V57. Invalid AT and aggregate bodies must leave the last good definition intact.
+statement ok
+create view v as select y,sum(x) as measure m,m at(where y=1) as measure b from t;
+
+statement error
+create or replace view v as select y,sum(x) as measure m,m at(where typo=1) as measure b from t;
+----
+typo
+
+statement error
+create or replace view v as select y,sum(x) as measure m,m at(set typo=1) as measure b from t;
+----
+typo
+
+statement error
+create or replace view v as select y,sum(x) as measure m,m at(set y=current typo-1) as measure b from t;
+----
+typo
+
+statement error
+create or replace view v as select y,sum(typo) as measure b from t;
+----
+typo
+
+query TI
+select view_name,contains(definition_sql,'typo')::int from temp.main.defs where view_name='v';
+----
+v	0
+
+query II rowsort
+select y,aggregate(b) from v group by y;
+----
+1	30
+2	30
+
+statement ok
+create view renamed(fiscal_year,total,prior) as
+select y,sum(x) as measure m,m at(set y=current y-1) as measure p from t;
+
+query II rowsort
+select fiscal_year,aggregate(prior) from renamed group by fiscal_year;
+----
+1	NULL
+2	30
+
+# V64. Local and inherited leaves use their own input namespaces.
+statement ok
+create view inherited as select y,aggregate(m)*2 as measure b from a h;
+
+query II rowsort
+select y,aggregate(b) from inherited group by y;
+----
+1	60
+2	240
+
+statement ok
+create view mixed as select y,m+count(*) as measure b from a h;
+
+query II rowsort
+select y,aggregate(b) from mixed group by y;
+----
+1	32
+2	122
+
+# V65. Resolve both bare and explicit forward references before validation.
+statement ok
+create view siblings as select y,m*2 as measure b,aggregate(m)*2 as measure c,sum(x) as measure m from t;
+
+query III rowsort
+select y,aggregate(b),aggregate(c) from siblings group by y;
+----
+1	60	60
+2	240	240
+
+# V66. A decoration referencing a computed dimension binds in recomputation scope.
+statement ok
+create view nested_filter as
+select y,lower(r) as reg,sum(x) as measure m,
+       aggregate(m) filter(where exists(select 1 from (values (1)) z(r) where reg='n')) as measure b
+from t;
+
+query II rowsort
+select y,aggregate(b) from nested_filter group by y;
+----
+1	10
+2	40
+
+# V67. One declaration can contain row-preserving windows and ordinary aggregates.
+statement ok
+create view mixed_window as select y,sum(x) as measure m,sum(y) over() as measure b from t;
+
+query III rowsort
+select y,aggregate(m),aggregate(b) from mixed_window group by y;
+----
+1	30	12
+2	120	12
+
+statement error
+create or replace view mixed_window as select y,sum(typo) as measure m,sum(y) over() as measure b from t;
+----
+typo
+
+query II rowsort
+select y,aggregate(b) from mixed_window group by y;
+----
+1	12
+2	12
+
+# Validation must not execute a volatile input or demand a second scan.
+statement ok
+create sequence bind_counter;
+
+statement ok
+create view single_pass as select y,sum(x) as measure m from t where nextval('bind_counter')>0;
+
+query I
+select nextval('bind_counter');
+----
+1
+
+statement error
+select aggregate(m) from single_pass;
+----
+Cannot replay a volatile measure projection
+
+query I
+select aggregate(m) over() from single_pass limit 1;
+----
+150
+
+statement ok
+reset yardstick_definition_table;

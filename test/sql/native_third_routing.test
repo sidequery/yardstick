@@ -1,0 +1,249 @@
+# name: test/sql/native_third_routing.test
+# description: Resolve measure inputs before binding, including DML and shorthand projections.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table f as select * from (values (1,10),(1,20),(2,40)) t(y,x);
+
+statement ok
+create view m as select y,sum(x) as measure r from f;
+
+# T01. Native statements retain DuckDB's parameter inference across all write forms.
+statement ok
+create table dest(y int,r int);
+
+statement ok
+prepare ordinary_insert as insert into dest select y,x from f where y=abs(?);
+
+statement ok
+execute ordinary_insert(-1);
+
+statement ok
+prepare ordinary_update as update dest set r=(select max(x) from f where y=abs(?)) where y=1;
+
+statement ok
+execute ordinary_update(-2);
+
+statement ok
+prepare ordinary_delete as delete from dest where y=abs(?);
+
+statement ok
+execute ordinary_delete(-2);
+
+query II
+select * from dest;
+----
+1	40
+1	40
+
+statement ok
+execute ordinary_delete(-1);
+
+query I
+select count(*) from dest;
+----
+0
+
+statement ok
+create view reg as select * from f;
+
+statement ok
+prepare ordinary_read as select y,y from reg where y=?;
+
+query II
+execute ordinary_read(1);
+----
+1	1
+1	1
+
+statement ok
+prepare semantic_insert as insert into dest select y,aggregate(r) from m where y=abs(?) group by y;
+
+statement ok
+execute semantic_insert(-1);
+
+statement ok
+execute semantic_insert(-2);
+
+query II rowsort
+select * from dest;
+----
+1	30
+2	40
+
+statement ok
+prepare semantic_update as update dest set r=(select aggregate(r) from m where y=abs(?)) where y=1;
+
+statement ok
+execute semantic_update(-2);
+
+statement ok
+prepare semantic_delete as delete from dest where r=(select aggregate(r) from m where y=abs(?));
+
+statement ok
+execute semantic_delete(-2);
+
+query I
+select count(*) from dest;
+----
+0
+
+statement ok
+prepare insert_results as insert into dest select y,aggregate(r) from m
+where y=abs(?) and y<abs(?) group by y returning *;
+
+query II
+execute insert_results(-1,-2);
+----
+1	30
+
+# T07. Synthesized stars get source spans inside DDL and each nested query.
+statement ok
+create table via_from as from m;
+
+query II rowsort
+select * from via_from;
+----
+1	30
+2	40
+
+statement ok
+create table via_table as table m;
+
+query II rowsort
+select * from via_table;
+----
+1	30
+2	40
+
+query II rowsort
+with d as (table m) select * from d;
+----
+1	30
+2	40
+
+query II rowsort
+with d as (from m) from d;
+----
+1	30
+2	40
+
+query II rowsort
+from m select y,aggregate(r) group by y;
+----
+1	30
+2	40
+
+# T11. An unrelated table function runs exactly once per bind.
+statement ok
+create sequence s;
+
+query I
+select count(*) from range(1,nextval('s')+1);
+----
+1
+
+query I
+select nextval('s');
+----
+2
+
+statement ok
+create sequence star_seq;
+
+query I
+select * from range(1,nextval('star_seq')+1);
+----
+1
+
+query I
+select nextval('star_seq');
+----
+2
+
+statement ok
+create sequence shadow_seq;
+
+query I
+with m as (select * from range(1,nextval('shadow_seq')+1)) select count(*) from m;
+----
+1
+
+query I
+select nextval('shadow_seq');
+----
+2
+
+statement ok
+create sequence ctas_seq;
+
+statement ok
+create table native_copy as select * from range(1,nextval('ctas_seq')+1);
+
+query I
+select nextval('ctas_seq');
+----
+2
+
+statement ok
+describe select * from f;
+
+statement ok
+show select * from f;
+
+statement ok
+summarize select * from f;
+
+query TTT
+select column_name,min,max from (summarize select * from m) where column_name='r';
+----
+r	30	40
+
+# A shorthand view forwards live measure lineage just like SELECT *.
+statement ok
+create view forwarded as table m;
+
+statement ok
+create or replace view m as select y,sum(x*10) as measure r from f;
+
+query II rowsort
+select * from forwarded;
+----
+1	300
+2	400
+
+# The same prepared statement must rebind its write to the replacement.
+statement ok
+execute semantic_insert(-2);
+
+query I
+select max(r) from dest;
+----
+400
+
+statement ok
+set yardstick_definition_table='temp.main.defs';
+
+statement ok
+create view stored as select y,sum(x) as measure r from f;
+
+statement ok
+prepare store_insert as insert into dest select y,aggregate(r) from stored where y=abs(?) group by y;
+
+statement ok
+execute store_insert(-1);
+
+query I
+select count(*) from dest where y=1 and r=30;
+----
+2
+
+query II rowsort
+with d as (table stored) select * from d;
+----
+1	30
+2	40

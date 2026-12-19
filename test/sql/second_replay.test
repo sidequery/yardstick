@@ -1,0 +1,52 @@
+# name: test/sql/second_replay.test
+# description: Joins selecting individual occurrences cannot match facts by projected keys.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+CREATE TABLE occurrence_sales AS SELECT * FROM (VALUES (1,10),(1,20),(2,40),(3,80),(NULL,160)) t(y,x);
+
+statement ok
+CREATE VIEW occurrence_v AS SELECT y,sum(x) AS MEASURE m,count(*) AS MEASURE n FROM occurrence_sales;
+
+# S23. Matching every y=1 would count both facts although only one survived.
+statement error
+SELECT count(*),AGGREGATE(v.n) FROM (VALUES (1)) d(k) ASOF JOIN occurrence_v v ON d.k>=v.y;
+----
+right of an ASOF join
+
+statement error
+SELECT count(*),AGGREGATE(v.m) FROM occurrence_v v POSITIONAL JOIN (VALUES (1),(2),(3)) r(k) WHERE k=1;
+----
+POSITIONAL join
+
+statement error
+SELECT AGGREGATE(v.n) AT (VISIBLE) FROM (VALUES (1),(2),(3)) r(k) POSITIONAL JOIN occurrence_v v WHERE k=1;
+----
+POSITIONAL join
+
+# ASOF retains each matching left input. Equal left keys are separate facts.
+query III
+SELECT count(*),AGGREGATE(v.m),AGGREGATE(v.n)
+FROM occurrence_v v ASOF JOIN (VALUES (1)) d(k) ON v.y>=d.k;
+----
+4	150	4
+
+# ALL does not replay the join.
+query II
+SELECT count(*),AGGREGATE(v.m) AT (ALL)
+FROM occurrence_v v POSITIONAL JOIN (VALUES (1),(2),(3)) r(k) WHERE k=1;
+----
+1	310
+
+# S21/S22. A generated whole-row comparison must stay out of the
+# volatility probe and avoid a caller's alias in the replayed join.
+statement ok
+CREATE VIEW occurrence_star AS SELECT *,sum(x) AS MEASURE total FROM occurrence_sales;
+
+query II
+SELECT count(*),AGGREGATE(v.total)
+FROM occurrence_star v JOIN (VALUES (1),(1),(2)) _inner(k) ON v.y=_inner.k;
+----
+5	70

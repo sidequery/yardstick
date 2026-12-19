@@ -1,0 +1,320 @@
+# name: test/sql/native_fifth_replay.test
+# description: Bind literal and macro inputs in the correct catalog and lexical scope.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table f as select * from (values (1,10),(1,20),(2,40)) t(y,x);
+
+statement ok
+create view m as select y,sum(x) as measure r from f;
+
+# V03. Qualify relations inside both forms before saving the definition.
+statement ok
+create view vt as select y,sum(x) as measure total from query_table('f');
+
+statement ok
+create view vq as select y,sum(x) as measure total from query('select * from f');
+
+statement ok
+create schema aux;
+
+statement ok
+create table aux.f as select 3 y,999 x;
+
+statement ok
+set schema='aux';
+
+query I
+select aggregate(total) from main.vt;
+----
+70
+
+query I
+select aggregate(total) from main.vq;
+----
+70
+
+statement ok
+set schema='main';
+
+# V15. Expanding an input must not erase invalid argument names.
+statement error
+select * from query_table('m',garbage:=true);
+----
+Invalid named parameter
+
+statement error
+select * from query(garbage:='select * from m');
+----
+Invalid named parameter
+
+# V21. An ordinary forwarding view can later acquire measure lineage.
+statement ok
+create view plain as select y,x::hugeint as r from f;
+
+statement ok
+create view via_name as select * from query_table('plain');
+
+statement ok
+create view via_sql as select * from query('select * from plain');
+
+statement ok
+create macro initially_plain() as table select * from plain;
+
+statement ok
+create macro forwarding(a) as table select * from query_table(a);
+
+statement ok
+create view via_forwarding as select * from forwarding('plain');
+
+statement ok
+create or replace view plain as select y,sum(x) as measure r from f;
+
+query II rowsort
+select * from via_name;
+----
+1	30
+2	40
+
+query II rowsort
+select * from via_sql;
+----
+1	30
+2	40
+
+query II rowsort
+select * from via_forwarding;
+----
+1	30
+2	40
+
+# V22. An inner static lookup sees the same CTE as the caller.
+statement ok
+create sequence s;
+
+statement ok
+create view danger as select * from range(1,nextval('s')+1) d(k);
+
+query I
+with danger(k) as (select 1) select aggregate(r) from m join query_table('danger') d on m.y=d.k;
+----
+30
+
+query I
+with danger(k) as (select 2) select aggregate(r) from m join query('select * from danger') d on m.y=d.k;
+----
+40
+
+query I
+select currval('s');
+----
+1
+
+# V23. Modifier arguments must be visible to expansion and probe validation.
+query I
+select aggregate(r) at(set y=(select max(y) from query_table('f'))) from m;
+----
+40
+
+query I
+select aggregate(r) at(where (select r from query_table('m'))>0) from m;
+----
+70
+
+statement error
+select aggregate(r) at(where exists(select * from query_table('danger'))) from m;
+----
+volatile or unproven table function argument
+
+query I
+select currval('s');
+----
+1
+
+# V13. Rebind saved macro bodies, including previously ordinary dependencies.
+query II rowsort
+select * from initially_plain();
+----
+1	30
+2	40
+
+statement ok
+create macro grouped() as table select y,r from m;
+
+statement ok
+create macro scalar() as (select aggregate(r) from m);
+
+statement ok
+create macro doubled() as scalar()*2;
+
+statement ok
+create macro shifted() as (select aggregate(r) at(set y=1) from m);
+
+statement ok
+create macro filtered(yr) as (select aggregate(r) from m where y=yr);
+
+query I
+select filtered(1);
+----
+30
+
+statement ok
+prepare p as select * from grouped() where y=?;
+
+statement ok
+prepare q as select scalar();
+
+statement ok
+create or replace view m as select y,sum(2*x) as measure r from f;
+
+query II
+execute p(1);
+----
+1	60
+
+query I
+execute q;
+----
+140
+
+query II rowsort
+select * from grouped();
+----
+1	60
+2	80
+
+query I
+select scalar();
+----
+140
+
+query II
+select filtered(1),filtered(2);
+----
+60	80
+
+statement error
+create macro shifted_param(yr) as (select aggregate(r) at(set y=yr) from m);
+----
+An AT modifier in a parameterized or overloaded macro requires a separate view
+
+statement ok
+create macro multi(a) as (select r from m where y=a), (a,b) as (select r+b from m where y=a);
+
+statement error
+select multi(1);
+----
+Cannot resolve an overloaded macro over a Yardstick measure
+
+query II
+select "doubled()", "shifted()" from (select doubled(),shifted()) t;
+----
+280	60
+
+# V14. Inspect table and scalar macro bodies after parameter substitution.
+statement ok
+create macro mm() as table select * from query_table('m');
+
+statement ok
+create macro mf(a) as table select * from query_table(a);
+
+statement ok
+create macro mf_default(a:='m') as table select * from query_table(a);
+
+statement error
+select * from mf('m',garbage:=1);
+----
+does not support the supplied arguments
+
+statement ok
+create view via_macro as select * from mf('m');
+
+statement ok
+create macro get_r() as (select r from query_table('m') where y=2);
+
+query II rowsort
+select * from mm();
+----
+1	60
+2	80
+
+query II rowsort
+select * from mf('m');
+----
+1	60
+2	80
+
+query I
+select aggregate(r) from mf_default();
+----
+140
+
+query II rowsort
+select * from mf(a:='m');
+----
+1	60
+2	80
+
+query II rowsort
+select * from via_macro;
+----
+1	60
+2	80
+
+query II rowsort
+select y,get_r() from m group by y;
+----
+1	140
+2	140
+
+# V03. A durable store enforces the same temporary input boundary.
+statement ok
+set yardstick_definition_table='memory.main.defs';
+
+statement ok
+create temp table tt as select 10 x;
+
+statement error
+create view invalid as select sum(x) as measure total from query_table('tt');
+----
+cannot reference temporary table
+
+statement ok
+create view stored as select y,sum(x) as measure total from query('select * from query_table(''f'')');
+
+statement ok
+set schema='aux';
+
+query I
+select aggregate(total) from main.stored;
+----
+70
+
+statement ok
+set schema='main';
+
+statement ok
+create macro stored_total() as (select aggregate(total) from stored);
+
+statement ok
+create macro stored_year(yr) as table select aggregate(total) as amount from stored where y=yr;
+
+statement ok
+prepare read_stored as select stored_total();
+
+statement ok
+create or replace view stored as select y,sum(3*x) as measure total from f;
+
+query I
+execute read_stored;
+----
+210
+
+query I
+select amount from stored_year(2);
+----
+120

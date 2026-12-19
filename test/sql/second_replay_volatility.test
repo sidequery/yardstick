@@ -1,0 +1,72 @@
+# name: test/sql/second_replay_volatility.test
+# description: Join replay checks bound views and macros before any evaluation.
+# group: [yardstick]
+
+require yardstick
+
+statement ok
+CREATE TABLE replay_sales AS SELECT * FROM (VALUES (1,10),(1,20),(2,40),(3,80),(NULL,160)) t(y,x);
+
+statement ok
+CREATE VIEW replay_v AS SELECT y,sum(x) AS MEASURE m,count(*) AS MEASURE n FROM replay_sales;
+
+statement ok
+CREATE TABLE replay_keys AS SELECT * FROM (VALUES (1,'a'),(1,'a'),(2,'b'),(4,'c')) d(y,z);
+
+# S21. A stable view, table macro or scalar macro can be replayed.
+statement ok
+CREATE VIEW replay_constant AS SELECT 1 AS k;
+
+statement ok
+CREATE MACRO replay_allowed() AS TABLE SELECT k FROM replay_constant;
+
+statement ok
+CREATE MACRO replay_match(a,b) AS a=b;
+
+query III
+SELECT count(*),AGGREGATE(v.m),AGGREGATE(v.n)
+FROM replay_v v JOIN replay_allowed() d ON replay_match(v.y,d.k);
+----
+2	30	2
+
+statement ok
+CREATE SEQUENCE replay_seq START 1;
+
+statement ok
+CREATE VIEW replay_volatile AS SELECT nextval('replay_seq') AS k;
+
+statement ok
+CREATE MACRO replay_volatile_rows() AS TABLE SELECT nextval('replay_seq') AS k;
+
+statement ok
+PRAGMA disable_optimizer;
+
+statement error
+SELECT count(*),AGGREGATE(v.m),AGGREGATE(v.n)
+FROM replay_v v JOIN replay_volatile ON k=1;
+----
+volatile or unproven join predicate
+
+statement error
+SELECT count(*),AGGREGATE(v.m),AGGREGATE(v.n)
+FROM replay_v v JOIN replay_volatile_rows() d ON d.k=1;
+----
+volatile or unproven join predicate
+
+# An aggregate's spelling is not proof of what this call executes.
+statement ok
+CREATE MACRO median(a,b) AS nextval('replay_seq');
+
+statement error
+SELECT count(*),AGGREGATE(v.n)
+FROM replay_v v JOIN replay_keys d ON median(v.y,d.y)<=20;
+----
+volatile or unproven join predicate
+
+query I
+SELECT nextval('replay_seq');
+----
+1
+
+statement ok
+PRAGMA enable_optimizer;

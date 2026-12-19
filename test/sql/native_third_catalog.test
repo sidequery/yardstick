@@ -1,0 +1,339 @@
+# name: test/sql/native_third_catalog.test
+# description: Bind view bodies and DDL to the same sources across schemas, replacements and shadows.
+# group: [yardstick]
+
+require-env YARDSTICK_NATIVE_PEG 1
+
+require yardstick
+
+statement ok
+create table f as select * from (values (1,10),(1,20),(2,40)) t(y,x);
+
+statement ok
+create view m as select y,sum(x) as measure r from f;
+
+# T03. Explicit main.m names the permanent measure in DDL and DML too.
+statement ok
+create temp view m as select 9 y,90 r;
+
+statement ok
+create view a as select y,aggregate(r) as rr from main.m group by y;
+
+query II rowsort
+select * from a;
+----
+1	30
+2	40
+
+statement ok
+create table dest as select 0 y;
+
+statement ok
+update dest set y=(select max(y) from main.m);
+
+query I
+select * from dest;
+----
+2
+
+statement ok
+delete from dest where exists(select 1 from main.m where y=1);
+
+query I
+select count(*) from dest;
+----
+0
+
+statement ok
+alter view main.m rename to renamed;
+
+query II
+select * from m;
+----
+9	90
+
+query II rowsort
+select * from renamed;
+----
+1	30
+2	40
+
+statement ok
+drop view m;
+
+statement ok
+alter view renamed rename to m;
+
+# T05. Explicit calls are expressions whose input formulas rebind on EXECUTE.
+statement ok
+create view p as select y,aggregate(r) as rr from m group by y;
+
+statement ok
+prepare ps as select * from p;
+
+query II rowsort
+execute ps;
+----
+1	30
+2	40
+
+statement ok
+begin;
+
+statement ok
+create or replace view m as select y,sum(x*10) as measure r from f;
+
+query II rowsort
+execute ps;
+----
+1	300
+2	400
+
+statement ok
+rollback;
+
+query II rowsort
+execute ps;
+----
+1	30
+2	40
+
+statement ok
+drop view p;
+
+statement ok
+drop view m;
+
+# T06. Pin both scalar and table macros when replaying the defining query.
+statement ok
+create schema aux;
+
+statement ok
+create macro chunk() as table select * from f;
+
+statement ok
+create macro scale_x(x) as x*2;
+
+statement ok
+create view mac as select y,sum(scale_x(x)) as measure r from chunk();
+
+statement ok
+create macro aux.chunk() as table select 3 y,999 x;
+
+statement ok
+create macro aux.scale_x(x) as x*100;
+
+statement ok
+set schema='aux';
+
+query I
+select aggregate(r) from main.mac;
+----
+140
+
+query II rowsort
+select y,aggregate(r) from main.mac group by y;
+----
+1	60
+2	80
+
+statement ok
+set schema='main';
+
+statement ok
+set yardstick_definition_table='temp.main.defs';
+
+# T08. The ordinary fast path still requires a SELECT inside yardstick().
+statement error
+explain select * from yardstick('create table unexpected as select 1 i');
+----
+SELECT
+
+query I
+select count(*) from duckdb_tables() where table_name='unexpected';
+----
+0
+
+statement ok
+create view m as select y,sum(x) as measure r from f;
+
+# T02. A stored projection retains the defining source after a schema change.
+statement ok
+create view p as select y,r as pp from m;
+
+statement ok
+create view shorthand as table m;
+
+# T06. The table reference includes LATERAL. Qualify the macro name inside it.
+statement ok
+create view stored_mac as select y,sum(main.scale_x(x)) as measure r from lateral chunk() c;
+
+statement ok
+create view aux.m as select y,sum(x*10) as measure r from main.f;
+
+statement ok
+set schema='aux';
+
+query I
+select aggregate(pp) from main.p;
+----
+70
+
+query I
+select aggregate(r) from main.shorthand;
+----
+70
+
+query I
+select aggregate(r) from main.stored_mac;
+----
+140
+
+query I
+select aggregate(r) from m;
+----
+700
+
+statement ok
+set schema='main';
+
+# T05. The store also retains calls, including a view header.
+statement ok
+create view consumed(yr,total) as select y,aggregate(r) as rr from m group by y;
+
+statement ok
+prepare stored_ps as select yr,total from consumed;
+
+query II rowsort
+execute stored_ps;
+----
+1	30
+2	40
+
+statement ok
+create or replace view m as select y,sum(x*10) as measure r from f;
+
+query II rowsort
+execute stored_ps;
+----
+1	300
+2	400
+
+# T04. Replacements may forward or consume a measure without declaring one.
+statement ok
+create view b as select y,sum(x*10) as measure r from f;
+
+statement ok
+create or replace view m as select y,r from b;
+
+query II rowsort
+select * from m;
+----
+1	300
+2	400
+
+query I
+select aggregate(r) from m;
+----
+700
+
+statement ok
+create or replace view m as select y,aggregate(r) as rr from b group by y;
+
+query II rowsort
+select * from m;
+----
+1	300
+2	400
+
+statement ok
+create or replace view m as select y,sum(x) as measure r from f;
+
+# T08. Ordinary CTAS and CREATE VIEW accept the same AT clauses as SELECT.
+statement ok
+create table totals as select y,aggregate(r) at(all) as rr from m group by y;
+
+query II rowsort
+select * from totals;
+----
+1	70
+2	70
+
+statement ok
+create view totals_view as select y,aggregate(r) at(all) as rr from m group by y;
+
+query II rowsort
+select * from totals_view;
+----
+1	70
+2	70
+
+# T05. The view reports rewrite warnings at declaration, not on each rebind.
+statement ok
+set enable_logging=true;
+
+statement ok
+create view warned as select aggregate(r) at(all) as total from m where y=1;
+
+statement ok
+set warnings_as_errors=true;
+
+query I
+select total from warned;
+----
+70
+
+statement error
+create view invalid_warning as select aggregate(r) at(all) as total from m where y=1;
+----
+does not preserve outer WHERE
+
+statement ok
+set warnings_as_errors=false;
+
+statement ok
+reset enable_logging;
+
+# T09. A two-part reference can be catalog.view in a different database.
+statement ok
+attach ':memory:' as other;
+
+statement ok
+create table other.f as select 1 y,10 x;
+
+statement ok
+create view other.m as select y,sum(x) as measure r from other.f;
+
+statement ok
+create view other.dd as select y,r*2 as measure d from other.m;
+
+query I
+select aggregate(d) from other.dd;
+----
+20
+
+# Replacement scans are considered only after DuckDB checks native entries.
+statement ok
+drop view aux.m;
+
+statement ok
+create view aux.m as select 99 y,999 r;
+
+statement ok
+set search_path='main,aux';
+
+query II
+select * from m;
+----
+99	999
+
+statement ok
+drop view m;
+
+query I
+select aggregate(r) from main.m;
+----
+70
+
+statement ok
+reset yardstick_definition_table;
