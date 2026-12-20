@@ -358,3 +358,10 @@ dependencies = [
  "serial_test",
  "thiserror",
 ]
+
+[[package]]
+name = "yardstick-ffi"
+version = "0.1.0"
+dependencies = [
+ "yardstick",
+]

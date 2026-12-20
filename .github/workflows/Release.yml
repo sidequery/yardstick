@@ -85,7 +85,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          cd yardstick-rs && cargo build --release
+          cd yardstick-rs && cargo build --release -p yardstick-ffi
           cd ..
           mkdir -p build/release
           cd build/release

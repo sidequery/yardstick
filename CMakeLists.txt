@@ -140,14 +140,14 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(Corrosion)
 
-# Import the Rust crate
+# Import the Rust staticlib crate
 corrosion_import_crate(MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/yardstick-rs/Cargo.toml"
-    CRATES "yardstick"
+    CRATES "yardstick-ffi"
 )
 
 # Avoid MSVC import-lib name clashes with the loadable extension output.
-if(WIN32 AND TARGET yardstick-static)
-    set_target_properties(yardstick-static PROPERTIES OUTPUT_NAME yardstick_rust)
+if(WIN32 AND TARGET yardstick_ffi-static)
+    set_target_properties(yardstick_ffi-static PROPERTIES OUTPUT_NAME yardstick_rust)
 endif()
 
 # Include Rust library headers
@@ -215,8 +215,8 @@ if(YARDSTICK_BUILD_GRAMMAR_TEST_EXTENSION)
 endif()
 
 # Link the Rust static library
-target_link_libraries(${EXTENSION_NAME} yardstick-static)
-target_link_libraries(${LOADABLE_EXTENSION_NAME} yardstick)
+target_link_libraries(${EXTENSION_NAME} yardstick_ffi-static)
+target_link_libraries(${LOADABLE_EXTENSION_NAME} yardstick_ffi)
 
 # On macOS, we need to link against some system frameworks
 if(APPLE)

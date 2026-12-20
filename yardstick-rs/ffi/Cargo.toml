@@ -1,0 +1,13 @@
+[package]
+name = "yardstick-ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "C staticlib wrapper for yardstick DuckDB extension"
+
+[lib]
+name = "yardstick_ffi"
+crate-type = ["staticlib"]
+
+[dependencies]
+yardstick = { path = ".." }

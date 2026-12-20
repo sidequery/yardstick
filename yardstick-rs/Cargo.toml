@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "ffi"]
+default-members = ["."]
+
 [package]
 name = "yardstick"
 version = "0.1.0"
@@ -5,7 +9,7 @@ edition = "2021"
 description = "Measures in SQL - A DuckDB extension implementing Julian Hyde's paper"
 
 [lib]
-crate-type = ["rlib", "staticlib"]
+crate-type = ["rlib"]
 
 [dependencies]
 thiserror = "2.0"
@@ -16,3 +20,11 @@ once_cell = "1.19"
 
 [dev-dependencies]
 serial_test = "3.2.0"
+
+# Trim DWARF in dev/test builds: keep file:line backtraces for yardstick while
+# omitting debuginfo from dependencies to reduce artifact size and SSD writes.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
