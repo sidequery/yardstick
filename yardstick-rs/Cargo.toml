@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "ffi"]
+default-members = ["."]
+
 [package]
 name = "yardstick"
 version = "0.1.0"
@@ -5,7 +9,7 @@ edition = "2021"
 description = "Measures in SQL - A DuckDB extension implementing Julian Hyde's paper"
 
 [lib]
-crate-type = ["rlib", "staticlib"]
+crate-type = ["rlib"]
 
 [dependencies]
 thiserror = "2.0"
